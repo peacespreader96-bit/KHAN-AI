@@ -15,7 +15,6 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -38,17 +37,17 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
@@ -56,6 +55,7 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Menu
@@ -87,7 +87,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
-import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -102,7 +101,6 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -118,19 +116,17 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 import kotlin.math.roundToInt
@@ -178,179 +174,221 @@ private fun AkhmApp(core: AkhmCore) {
     val snackbar = remember { SnackbarHostState() }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
 
-    var tab by remember { mutableIntStateOf(0) } // 0=Chat, 1=Models, 2=Studio, 3=Device
+    var tab by remember { mutableIntStateOf(0) }
     var settings by remember { mutableStateOf(core.loadSettings()) }
     var deviceHealth by remember { mutableStateOf(core.inspectDeviceHealth()) }
+    var logFolderLabel by remember { mutableStateOf(AkhmLogger.getLogFolderLabel(ctx)) }
+    var logPreview by remember { mutableStateOf(AkhmLogger.readRecentLogs(ctx)) }
 
     var conversations by remember { mutableStateOf(core.db.listConversations()) }
     var activeConvId by remember {
-        mutableLongStateOf(conversations.firstOrNull()?.id ?: core.db.createConversation("AKHM Chat"))
+        mutableLongStateOf(conversations.firstOrNull()?.id ?: core.db.createConversation("New Chat"))
     }
     var messages by remember { mutableStateOf(core.db.listMessages(activeConvId)) }
     var models by remember { mutableStateOf(core.db.listModels()) }
     var gallery by remember { mutableStateOf(core.db.listGallery()) }
 
     var activeLlm by remember { mutableStateOf<LocalModel?>(null) }
-    var visionLoaded by remember { mutableStateOf(false) }
+    var hasVision by remember { mutableStateOf(false) }
     var llmLoading by remember { mutableStateOf(false) }
     var generating by remember { mutableStateOf(false) }
     var activeGenId by remember { mutableLongStateOf(0L) }
     var streamingRaw by remember { mutableStateOf("") }
-    var streamingStartsInThink by remember { mutableStateOf(false) }
 
     var inputText by remember { mutableStateOf("") }
     var pendingAttachments by remember { mutableStateOf<List<ChatAttachment>>(emptyList()) }
     var showAttachSheet by remember { mutableStateOf(false) }
-    var pendingAttachKind by remember { mutableStateOf("TXT") }
-    var pendingImportType by remember { mutableStateOf("GGUF") }
+    var showModelPicker by remember { mutableStateOf(false) }
 
-    // SD Studio state
     var sdPrompt by remember { mutableStateOf("") }
-    var sdNegPrompt by remember { mutableStateOf("blurry, low quality, distorted, extra limbs, watermark") }
-    var sdLcmMode by remember { mutableStateOf(true) }
+    var sdNegPrompt by remember { mutableStateOf("blurry, low quality, distorted, watermark") }
+    var sdWidth by remember { mutableIntStateOf(512) }
+    var sdHeight by remember { mutableIntStateOf(512) }
     var sdSteps by remember { mutableIntStateOf(4) }
-    var sdCfg by remember { mutableFloatStateOf(1.8f) }
-    var sdResIndex by remember { mutableIntStateOf(0) } // 0=512x512, 1=512x768, 2=768x512
-    var sdSeed by remember { mutableLongStateOf(42L) }
-    var sdRunning by remember { mutableStateOf(false) }
-    var sdProgressStep by remember { mutableIntStateOf(0) }
-    var sdProgressTotal by remember { mutableIntStateOf(4) }
+    var sdCfg by remember { mutableFloatStateOf(1.5f) }
+    var sdSeed by remember { mutableStateOf("-1") }
+    var sdLcmMode by remember { mutableStateOf(true) }
+    var sdGenerating by remember { mutableStateOf(false) }
+    var sdStepCur by remember { mutableIntStateOf(0) }
+    var sdStepTotal by remember { mutableIntStateOf(0) }
 
-    fun updateSettings(updated: InferenceSettings) {
-        settings = updated
-        core.saveSettings(updated)
-    }
+    var pendingImportType by remember { mutableStateOf("GGUF") }
+    var pendingAttachKind by remember { mutableStateOf("TXT") }
 
-    fun showToast(msg: String) {
-        scope.launch {
-            snackbar.currentSnackbarData?.dismiss()
-            snackbar.showSnackbar(message = msg, duration = SnackbarDuration.Short)
-        }
+    fun updateSettings(newSettings: InferenceSettings) {
+        settings = newSettings
+        core.saveSettings(newSettings)
     }
 
     fun refreshDb() {
         conversations = core.db.listConversations()
+        if (conversations.none { it.id == activeConvId }) {
+            activeConvId = conversations.firstOrNull()?.id ?: core.db.createConversation("New Chat")
+            conversations = core.db.listConversations()
+        }
         messages = core.db.listMessages(activeConvId)
         models = core.db.listModels()
         gallery = core.db.listGallery()
-        deviceHealth = core.inspectDeviceHealth()
+    }
+
+    fun loadLlmModel(model: LocalModel) {
+        if (llmLoading || generating) return
+        scope.launch {
+            llmLoading = true
+            val resolvedMmproj = core.resolveMmprojPath(model, models)
+            val ok = core.loadLlmExclusive(model, settings, resolvedMmproj)
+            llmLoading = false
+            if (ok) {
+                activeLlm = model
+                hasVision = core.activeHasVision
+                val vLabel = if (hasVision) " + Vision" else ""
+                snackbar.showSnackbar("Loaded ${model.name}$vLabel")
+            } else {
+                val err = core.lastNativeError().ifBlank { "Check RAM or file integrity." }
+                snackbar.showSnackbar("Failed to load ${model.name}: $err")
+            }
+            deviceHealth = core.inspectDeviceHealth()
+        }
+    }
+
+    val logFolderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) {
+            val ok = AkhmLogger.setLogDirectory(ctx, uri)
+            logFolderLabel = AkhmLogger.getLogFolderLabel(ctx)
+            logPreview = AkhmLogger.readRecentLogs(ctx)
+            scope.launch {
+                snackbar.showSnackbar(
+                    if (ok) "Global logger linked to selected folder (akhm_debug_log.txt)."
+                    else "Could not bind selected folder; using app private log."
+                )
+            }
+        }
     }
 
     val modelPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            showToast("Validating & importing $pendingImportType...")
-            val res = if (pendingImportType == "SD_ZIP") {
-                core.importSdZipValidated(uri).map { "Imported ${it.size} SD component(s)." }
-            } else {
-                core.importModelAtomic(uri, pendingImportType).map { "Imported ${it.name}." }
+        if (uri != null) {
+            scope.launch {
+                val res = if (pendingImportType == "SD_ZIP") {
+                    core.importSdZipValidated(uri).map { it.size }
+                } else {
+                    core.importModelAtomic(uri, pendingImportType).map { 1 }
+                }
+                res.onSuccess { count ->
+                    refreshDb()
+                    snackbar.showSnackbar("Imported $count model asset(s).")
+                }.onFailure { err ->
+                    snackbar.showSnackbar(err.message ?: "Import failed.")
+                }
             }
-            refreshDb()
-            showToast(res.getOrElse { it.message ?: "Import failed." })
         }
     }
 
     val attachPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            val res = core.extractAttachment(uri, pendingAttachKind)
-            res.onSuccess { att ->
-                pendingAttachments = pendingAttachments + att
-                if (att.kind == "IMAGE" && activeLlm != null && !visionLoaded) {
-                    showToast("No Vision mmproj loaded — pair an mmproj in Models & reload GGUF.")
+        if (uri != null) {
+            scope.launch {
+                core.prepareAttachment(uri, pendingAttachKind).onSuccess { att ->
+                    pendingAttachments = pendingAttachments + att
+                    if (att.kind == "IMAGE" && !hasVision) {
+                        snackbar.showSnackbar("Tip: Pair a Vision mmproj in Models and reload for image understanding.")
+                    }
+                }.onFailure { err ->
+                    snackbar.showSnackbar(err.message ?: "Attachment failed.")
                 }
-            }.onFailure { err ->
-                showToast(err.message ?: "Attachment failed.")
             }
         }
     }
 
-    fun launchGeneration(historyForGen: List<ChatMessage>) {
+    fun launchGeneration(historyForGen: List<ChatMessage>, imagePaths: List<String>) {
+        if (activeLlm == null) {
+            scope.launch { snackbar.showSnackbar("Select or load a GGUF model first.") }
+            return
+        }
         val genId = core.nextGenId()
         activeGenId = genId
         generating = true
         streamingRaw = ""
-        streamingStartsInThink = false
+
         scope.launch {
-            val buf = ByteArrayOutputStream()
-            var lastUiPost = 0L
-            var promptInThink = false
+            val utf8Accum = ByteArrayOutputStream()
+            var lastUiMs = 0L
             val tps = core.generateLlm(
                 genId = genId,
                 history = historyForGen,
                 settings = settings,
-                onPromptPrepared = { startsInThink ->
-                    promptInThink = startsInThink
-                    scope.launch(Dispatchers.Main) { streamingStartsInThink = startsInThink }
-                }
-            ) { bytes ->
-                synchronized(buf) { buf.write(bytes) }
+                imagePaths = imagePaths
+            ) { chunk ->
+                utf8Accum.write(chunk)
                 val now = System.currentTimeMillis()
-                if (now - lastUiPost >= 40L) {
-                    lastUiPost = now
-                    val snap = synchronized(buf) { buf.toByteArray().toString(Charsets.UTF_8) }
-                    scope.launch(Dispatchers.Main) { streamingRaw = snap }
+                if (now - lastUiMs >= 40L) {
+                    lastUiMs = now
+                    val snap = utf8Accum.toString("UTF-8")
+                    scope.launch(Dispatchers.Main) {
+                        if (activeGenId == genId) streamingRaw = snap
+                    }
                 }
             }
-            val finalRaw = synchronized(buf) { buf.toByteArray().toString(Charsets.UTF_8) }
-            generating = false
-            streamingRaw = ""
-            streamingStartsInThink = false
-            if (tps < 0f) {
-                val err = core.lastLlmError().ifBlank { "ensure a GGUF model is loaded." }
-                showToast("Generation error: $err")
-            } else if (finalRaw.isNotBlank()) {
-                val parsed = AkhmValidators.splitThinkingBlocks(finalRaw, assumeOpenThink = promptInThink)
-                val finalAnswer = parsed.answer.ifBlank {
-                    if (parsed.thinking.isNotBlank()) "" else finalRaw.trim()
-                }
-                core.db.insertMessage(
-                    ChatMessage(
-                        conversationId = activeConvId,
-                        role = "assistant",
-                        content = finalAnswer,
-                        thinking = parsed.thinking,
-                        tps = tps
+
+            val finalRaw = utf8Accum.toString("UTF-8")
+            withContext(Dispatchers.Main) {
+                generating = false
+                streamingRaw = ""
+                if (tps < 0f) {
+                    val detail = core.lastNativeError().ifBlank { "Ensure a GGUF model is loaded." }
+                    snackbar.showSnackbar("Generation error: $detail")
+                } else if (finalRaw.isNotBlank()) {
+                    val split = AkhmValidators.splitThinkingBlocks(finalRaw, core.lastTemplateOpenedThink)
+                    core.db.insertMessage(
+                        ChatMessage(
+                            conversationId = activeConvId,
+                            role = "assistant",
+                            content = split.answer.ifBlank { split.thinking },
+                            thinking = if (split.answer.isNotBlank()) split.thinking else "",
+                            tps = tps
+                        )
                     )
-                )
-                refreshDb()
+                    refreshDb()
+                }
             }
         }
     }
 
     fun sendUserMessage() {
-        val text = inputText.trim()
-        if ((text.isEmpty() && pendingAttachments.isEmpty()) || generating) return
-        if (activeLlm == null) {
-            showToast("Load a GGUF model in the Models tab first.")
-            return
+        val rawText = inputText.trim()
+        if (rawText.isEmpty() && pendingAttachments.isEmpty()) return
+        if (generating) return
+
+        val atts = pendingAttachments
+        val images = atts.filter { it.kind == "IMAGE" && it.localPath.isNotBlank() }.map { it.localPath }
+        val docContext = atts.filter { it.extractedText.isNotBlank() }
+            .joinToString("\n\n") { "[Attached ${it.kind}: ${it.name}]\n${it.extractedText}" }
+        val summary = atts.joinToString(" • ") { "[${it.kind}] ${it.name}" }
+
+        val displayPrompt = rawText.ifBlank {
+            if (images.isNotEmpty()) "Describe this image." else "Summarize the attached file(s)."
         }
-        val docAttachments = pendingAttachments.filter { it.extractedText.isNotBlank() }
-        val docContext = docAttachments.joinToString("\n\n") { "[Attachment: ${it.name}]\n${it.extractedText}" }
-        val images = pendingAttachments.filter { it.kind == "IMAGE" && it.localPath.isNotBlank() }.map { it.localPath }
-        val fileSummary = docAttachments.joinToString("\n") { "[${it.kind}] ${it.name}" }
-        val displayPrompt = text.ifBlank {
-            if (images.isNotEmpty()) "Describe this image." else "Analyze the attached file."
+        val fullLlmPrompt = buildString {
+            if (docContext.isNotBlank()) append(docContext).append("\n\n")
+            append(displayPrompt)
         }
 
-        if (images.isNotEmpty() && !visionLoaded) {
-            showToast("Vision mmproj not loaded — answering text-only. Pair mmproj in Models & reload.")
+        if (messages.isEmpty()) {
+            core.db.updateConversationTitle(activeConvId, displayPrompt.take(40))
         }
-
         core.db.insertMessage(
             ChatMessage(
                 conversationId = activeConvId,
                 role = "user",
                 content = displayPrompt,
-                attachmentsSummary = fileSummary,
-                promptContext = docContext,
-                imagePaths = images.joinToString("\n")
+                attachmentsSummary = summary,
+                llmPrompt = fullLlmPrompt,
+                imagePaths = images
             )
         )
         inputText = ""
         pendingAttachments = emptyList()
         refreshDb()
-        launchGeneration(core.db.listMessages(activeConvId))
+
+        launchGeneration(core.db.listMessages(activeConvId), images)
     }
 
     ModalNavigationDrawer(
@@ -369,21 +407,22 @@ private fun AkhmApp(core: AkhmCore) {
                             refreshDb()
                             scope.launch { drawerState.close() }
                         }) {
-                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
+                            Icon(Icons.Default.Add, contentDescription = null)
+                            Spacer(Modifier.width(4.dp))
                             Text("New")
                         }
                     }
                     Spacer(Modifier.height(12.dp))
+                    Text("Custom System Prompt", style = MaterialTheme.typography.labelLarge)
+                    Spacer(Modifier.height(6.dp))
                     OutlinedTextField(
                         value = settings.systemPrompt,
                         onValueChange = { updateSettings(settings.copy(systemPrompt = it)) },
-                        label = { Text("Custom System Prompt") },
-                        minLines = 2,
+                        modifier = Modifier.fillMaxWidth(),
                         maxLines = 4,
-                        modifier = Modifier.fillMaxWidth()
+                        placeholder = { Text("System instructions...") }
                     )
-                    Spacer(Modifier.height(12.dp))
+                    Spacer(Modifier.height(14.dp))
                     HorizontalDivider()
                     Spacer(Modifier.height(8.dp))
                     LazyColumn(modifier = Modifier.weight(1f)) {
@@ -397,20 +436,19 @@ private fun AkhmApp(core: AkhmCore) {
                                         refreshDb()
                                         scope.launch { drawerState.close() }
                                     }
-                                    .padding(vertical = 10.dp, horizontal = 8.dp),
+                                    .padding(horizontal = 8.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    conv.title,
+                                    text = conv.title,
                                     modifier = Modifier.weight(1f),
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
-                                    fontWeight = if (conv.id == activeConvId) FontWeight.Bold else FontWeight.Normal
+                                    fontWeight = if (conv.id == activeConvId) FontWeight.Bold else FontWeight.Normal,
+                                    color = if (conv.id == activeConvId) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
                                 )
                                 IconButton(onClick = {
                                     core.db.deleteConversation(conv.id)
-                                    val left = core.db.listConversations()
-                                    activeConvId = left.firstOrNull()?.id ?: core.db.createConversation("AKHM Chat")
                                     refreshDb()
                                 }) {
                                     Icon(Icons.Default.Delete, contentDescription = "Delete chat", modifier = Modifier.size(18.dp))
@@ -423,35 +461,103 @@ private fun AkhmApp(core: AkhmCore) {
         }
     ) {
         Scaffold(
+            snackbarHost = { SnackbarHost(snackbar) },
             topBar = {
+                val ggufModels = remember(models) { models.filter { it.type == "GGUF" } }
                 TopAppBar(
                     title = {
                         Column {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text("AKHM", fontWeight = FontWeight.Bold)
-                                if (visionLoaded) {
+                                if (hasVision) {
+                                    Spacer(Modifier.width(8.dp))
                                     Surface(
-                                        color = Color(0xFF14532D),
+                                        color = Color(0xFF15803D),
                                         shape = RoundedCornerShape(999.dp)
                                     ) {
                                         Row(
                                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                            verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            Icon(Icons.Default.Visibility, contentDescription = null, tint = Color(0xFF86EFAC), modifier = Modifier.size(12.dp))
-                                            Text("Vision", style = MaterialTheme.typography.labelSmall, color = Color(0xFF86EFAC), fontWeight = FontWeight.SemiBold)
+                                            Icon(
+                                                Icons.Default.Visibility,
+                                                contentDescription = null,
+                                                tint = Color.White,
+                                                modifier = Modifier.size(12.dp)
+                                            )
+                                            Spacer(Modifier.width(4.dp))
+                                            Text(
+                                                "Vision",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = Color.White,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
                                         }
                                     }
                                 }
                             }
-                            Text(
-                                text = activeLlm?.name ?: "Offline Local AI",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Box {
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .clickable { showModelPicker = true }
+                                        .padding(vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = when {
+                                            llmLoading -> "Loading model..."
+                                            activeLlm != null -> activeLlm!!.name
+                                            ggufModels.isNotEmpty() -> "Tap to select model"
+                                            else -> "Offline Local AI"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Icon(
+                                        imageVector = Icons.Default.ArrowDropDown,
+                                        contentDescription = "Switch Model",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                                DropdownMenu(
+                                    expanded = showModelPicker,
+                                    onDismissRequest = { showModelPicker = false }
+                                ) {
+                                    if (ggufModels.isEmpty()) {
+                                        DropdownMenuItem(
+                                            text = { Text("Import a GGUF in Models tab") },
+                                            onClick = {
+                                                showModelPicker = false
+                                                tab = 1
+                                            }
+                                        )
+                                    } else {
+                                        ggufModels.forEach { m ->
+                                            val paired = core.resolveMmprojPath(m, models).isNotBlank()
+                                            val prefix = if (m.id == activeLlm?.id) "✓ " else ""
+                                            val suffix = if (paired) " [VL]" else ""
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Text(
+                                                        text = "$prefix${m.name}$suffix",
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        fontWeight = if (m.id == activeLlm?.id) FontWeight.Bold else FontWeight.Normal
+                                                    )
+                                                },
+                                                onClick = {
+                                                    showModelPicker = false
+                                                    loadLlmModel(m)
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                     },
                     navigationIcon = {
@@ -471,10 +577,20 @@ private fun AkhmApp(core: AkhmCore) {
             },
             bottomBar = {
                 NavigationBar(modifier = Modifier.navigationBarsPadding()) {
-                    NavigationBarItem(selected = tab == 0, onClick = { tab = 0 }, icon = { Icon(Icons.Default.Chat, null) }, label = { Text("Chat") })
+                    NavigationBarItem(selected = tab == 0, onClick = { tab = 0 }, icon = { Icon(Icons.AutoMirrored.Filled.Chat, null) }, label = { Text("Chat") })
                     NavigationBarItem(selected = tab == 1, onClick = { tab = 1 }, icon = { Icon(Icons.Default.Tune, null) }, label = { Text("Models") })
                     NavigationBarItem(selected = tab == 2, onClick = { tab = 2 }, icon = { Icon(Icons.Default.AutoAwesome, null) }, label = { Text("Studio") })
-                    NavigationBarItem(selected = tab == 3, onClick = { tab = 3; deviceHealth = core.inspectDeviceHealth() }, icon = { Icon(Icons.Default.Memory, null) }, label = { Text("Device") })
+                    NavigationBarItem(
+                        selected = tab == 3,
+                        onClick = {
+                            tab = 3
+                            deviceHealth = core.inspectDeviceHealth()
+                            logFolderLabel = AkhmLogger.getLogFolderLabel(ctx)
+                            logPreview = AkhmLogger.readRecentLogs(ctx)
+                        },
+                        icon = { Icon(Icons.Default.Memory, null) },
+                        label = { Text("Device") }
+                    )
                 }
             }
         ) { innerPadding ->
@@ -483,8 +599,9 @@ private fun AkhmApp(core: AkhmCore) {
                     0 -> ChatTab(
                         messages = messages,
                         generating = generating,
+                        llmLoading = llmLoading,
                         streamingRaw = streamingRaw,
-                        streamingStartsInThink = streamingStartsInThink,
+                        expectOpenThink = core.lastTemplateOpenedThink,
                         inputText = inputText,
                         onInputChange = { inputText = it },
                         attachments = pendingAttachments,
@@ -492,15 +609,14 @@ private fun AkhmApp(core: AkhmCore) {
                         onOpenAttach = { showAttachSheet = true },
                         onSend = { sendUserMessage() },
                         onStop = { core.stopLlm(activeGenId) },
-                        onCopy = { copyToClipboard(ctx, it); showToast("Copied") },
+                        onCopy = { copyToClipboard(ctx, it); scope.launch { snackbar.showSnackbar("Copied") } },
                         onShare = { shareText(ctx, it) },
                         onEdit = { msg ->
                             inputText = msg.content
-                            val restoredImages = msg.imagePathList()
-                                .filter { File(it).exists() }
-                                .map { path -> ChatAttachment(name = File(path).name, kind = "IMAGE", localPath = path) }
-                            if (restoredImages.isNotEmpty()) {
-                                pendingAttachments = restoredImages
+                            if (msg.imagePaths.isNotEmpty()) {
+                                pendingAttachments = msg.imagePaths.map { p ->
+                                    ChatAttachment(name = File(p).name, kind = "IMAGE", localPath = p)
+                                }
                             }
                             core.db.deleteMessagesFrom(activeConvId, msg.id)
                             refreshDb()
@@ -509,50 +625,41 @@ private fun AkhmApp(core: AkhmCore) {
                             if (!generating) {
                                 core.db.deleteMessagesFrom(activeConvId, msg.id)
                                 refreshDb()
-                                launchGeneration(core.db.listMessages(activeConvId))
+                                val updatedHistory = core.db.listMessages(activeConvId)
+                                val lastImages = updatedHistory.lastOrNull { it.role == "user" }?.imagePaths ?: emptyList()
+                                launchGeneration(updatedHistory, lastImages)
                             }
                         }
                     )
                     1 -> ModelsTab(
                         models = models,
                         activeLlm = activeLlm,
-                        visionLoaded = visionLoaded,
+                        hasVision = hasVision,
                         llmLoading = llmLoading,
                         settings = settings,
                         deviceHealth = deviceHealth,
+                        core = core,
                         onSettingsChange = { updateSettings(it) },
                         onImport = { type ->
                             pendingImportType = type
                             modelPicker.launch(arrayOf("*/*"))
                         },
-                        onPairMmproj = { gguf, mmprojPath ->
-                            core.db.updateModelMmproj(gguf.id, mmprojPath)
+                        onLoadLlm = { model -> loadLlmModel(model) },
+                        onPairMmproj = { model, mmprojPath ->
+                            core.db.updateModelMmproj(model.id, mmprojPath)
                             refreshDb()
-                            val label = if (mmprojPath.isBlank()) "Auto-detect" else File(mmprojPath).name
-                            showToast("Vision mmproj set to $label. Tap Load to apply.")
-                        },
-                        onLoadLlm = { model ->
-                            scope.launch {
-                                llmLoading = true
-                                val ok = core.loadLlmExclusive(model, settings)
-                                llmLoading = false
-                                activeLlm = if (ok) model else null
-                                visionLoaded = ok && core.isVisionLoaded()
-                                deviceHealth = core.inspectDeviceHealth()
-                                val status = when {
-                                    ok && visionLoaded -> "Loaded ${model.name} (Vision Ready)"
-                                    ok -> "Loaded ${model.name} (Text Only)"
-                                    else -> "Failed to load ${model.name}"
-                                }
-                                showToast(status)
+                            val updated = core.db.listModels().firstOrNull { it.id == model.id }
+                            if (updated != null && activeLlm?.id == model.id) {
+                                loadLlmModel(updated)
                             }
                         },
                         onDeleteModel = { model ->
-                            core.db.deleteModel(model.id, model.path)
                             if (activeLlm?.id == model.id) {
                                 activeLlm = null
-                                visionLoaded = false
+                                hasVision = false
+                                core.shutdownAsync()
                             }
+                            core.db.deleteModel(model)
                             refreshDb()
                         }
                     )
@@ -563,89 +670,95 @@ private fun AkhmApp(core: AkhmCore) {
                         onPromptChange = { sdPrompt = it },
                         negPrompt = sdNegPrompt,
                         onNegPromptChange = { sdNegPrompt = it },
-                        lcmMode = sdLcmMode,
-                        onLcmToggle = { enabled ->
-                            sdLcmMode = enabled
-                            sdSteps = if (enabled) 4 else 20
-                            sdCfg = if (enabled) 1.8f else 7.0f
-                        },
+                        width = sdWidth,
+                        height = sdHeight,
+                        onResChange = { w, h -> sdWidth = w; sdHeight = h },
                         steps = sdSteps,
                         onStepsChange = { sdSteps = it },
                         cfg = sdCfg,
                         onCfgChange = { sdCfg = it },
-                        resIndex = sdResIndex,
-                        onResChange = { sdResIndex = it },
                         seed = sdSeed,
                         onSeedChange = { sdSeed = it },
-                        running = sdRunning,
-                        progressStep = sdProgressStep,
-                        progressTotal = sdProgressTotal,
-                        onGenerate = {
-                            val ckpt = models.firstOrNull { it.type == "SD_CHECKPOINT" }
-                            if (ckpt == null) {
-                                showToast("Import an SD 1.5 .safetensors/.ckpt/.gguf or ZIP in Models first.")
-                                return@StudioTab
-                            }
-                            val vae = models.firstOrNull { it.type == "SD_VAE" }?.path.orEmpty()
-                            val taesd = if (sdLcmMode) models.firstOrNull { it.type == "SD_TAESD" }?.path.orEmpty() else ""
-                            val lora = models.firstOrNull { it.type == "SD_LORA" }?.path.orEmpty()
-                            val (w, h) = when (sdResIndex) {
-                                1 -> 512 to 768
-                                2 -> 768 to 512
-                                else -> 512 to 512
-                            }
-                            sdRunning = true
-                            sdProgressStep = 0
-                            sdProgressTotal = sdSteps
-                            scope.launch {
-                                val res = core.generateSdImageExclusive(
-                                    checkpointPath = ckpt.path,
-                                    vaePath = vae,
-                                    taesdPath = taesd,
-                                    loraPath = lora,
-                                    loraStrength = 0.8f,
-                                    prompt = sdPrompt.trim(),
-                                    negativePrompt = sdNegPrompt.trim(),
-                                    width = w,
-                                    height = h,
-                                    steps = sdSteps,
-                                    cfgScale = sdCfg,
-                                    seed = sdSeed,
-                                    samplerMethod = if (sdLcmMode) "lcm" else "euler_a"
-                                ) { s, t ->
-                                    scope.launch(Dispatchers.Main) {
-                                        sdProgressStep = s
-                                        sdProgressTotal = t.coerceAtLeast(1)
-                                    }
-                                }
-                                sdRunning = false
+                        lcmMode = sdLcmMode,
+                        onLcmToggle = { enabled ->
+                            sdLcmMode = enabled
+                            if (enabled) { sdSteps = 4; sdCfg = 1.5f } else { sdSteps = 20; sdCfg = 7.0f }
+                        },
+                        generating = sdGenerating,
+                        stepCur = sdStepCur,
+                        stepTotal = sdStepTotal,
+                        onGenerate = { ckpt, vae, taesd, lora ->
+                            if (sdPrompt.isBlank()) {
+                                scope.launch { snackbar.showSnackbar("Enter a prompt first.") }
+                            } else {
+                                sdGenerating = true
+                                sdStepCur = 0
+                                sdStepTotal = sdSteps
                                 activeLlm = null
-                                visionLoaded = false
-                                refreshDb()
-                                showToast(res.fold({ "Image saved to offline gallery." }, { it.message ?: "Generation failed." }))
+                                hasVision = false
+                                scope.launch {
+                                    val res = core.generateSdImageExclusive(
+                                        checkpointPath = ckpt.path,
+                                        vaePath = vae?.path ?: "",
+                                        taesdPath = taesd?.path ?: "",
+                                        loraPath = lora?.path ?: "",
+                                        loraStrength = 0.8f,
+                                        prompt = sdPrompt.trim(),
+                                        negativePrompt = sdNegPrompt.trim(),
+                                        width = sdWidth,
+                                        height = sdHeight,
+                                        steps = sdSteps,
+                                        cfgScale = sdCfg,
+                                        seed = sdSeed.toLongOrNull() ?: -1L,
+                                        samplerMethod = if (sdLcmMode) "lcm" else "euler_a"
+                                    ) { cur, tot ->
+                                        scope.launch(Dispatchers.Main) {
+                                            sdStepCur = cur
+                                            sdStepTotal = tot
+                                        }
+                                    }
+                                    sdGenerating = false
+                                    res.onSuccess {
+                                        refreshDb()
+                                        snackbar.showSnackbar("Image generated and saved to offline gallery.")
+                                    }.onFailure { err ->
+                                        snackbar.showSnackbar(err.message ?: "Image generation failed.")
+                                    }
+                                    deviceHealth = core.inspectDeviceHealth()
+                                }
                             }
                         },
                         onCancel = { core.cancelSd() }
                     )
                     3 -> DeviceGuardTab(
                         health = deviceHealth,
-                        visionLoaded = visionLoaded,
-                        onRefresh = { deviceHealth = core.inspectDeviceHealth() },
+                        logFolderLabel = logFolderLabel,
+                        logPreview = logPreview,
+                        onRefresh = {
+                            deviceHealth = core.inspectDeviceHealth()
+                            logFolderLabel = AkhmLogger.getLogFolderLabel(ctx)
+                            logPreview = AkhmLogger.readRecentLogs(ctx)
+                        },
                         onCopyDiag = {
-                            val diag = "AKHM Device Guard\nSoC: ${deviceHealth.socLabel}\nBig Cores Pinned: ${deviceHealth.bigCoreCount}/${deviceHealth.totalCores}\nRAM Free: ${deviceHealth.availRamMb}/${deviceHealth.totalRamMb} MB\nVulkan: ${deviceHealth.vulkanVersionLabel}\nThermal: ${deviceHealth.thermalLabel}\nLLM Native: ${AkhmNative.llmAvailable} | Vision: $visionLoaded | SD Native: ${AkhmNative.sdAvailable}"
-                            copyToClipboard(ctx, diag)
-                            showToast("Diagnostics copied")
+                            val report = "SoC: ${deviceHealth.socLabel}\nBig Cores: ${deviceHealth.bigCoreCount}/${deviceHealth.totalCores}\n" +
+                                "RAM: ${deviceHealth.availRamMb}/${deviceHealth.totalRamMb} MB\n" +
+                                "Vulkan: ${deviceHealth.vulkanVersionLabel}\nThermal: ${deviceHealth.thermalLabel}"
+                            copyToClipboard(ctx, report)
+                            scope.launch { snackbar.showSnackbar("Diagnostics copied.") }
+                        },
+                        onPickLogFolder = { logFolderPicker.launch(null) },
+                        onCopyLogs = {
+                            val txt = AkhmLogger.readRecentLogs(ctx, 32_000)
+                            copyToClipboard(ctx, txt)
+                            scope.launch { snackbar.showSnackbar("Logs copied to clipboard.") }
+                        },
+                        onClearLogs = {
+                            AkhmLogger.clearLogs(ctx)
+                            logPreview = AkhmLogger.readRecentLogs(ctx)
+                            scope.launch { snackbar.showSnackbar("Logs cleared.") }
                         }
                     )
                 }
-
-                // Top-anchored non-blocking toast host (never covers the chat input bar)
-                SnackbarHost(
-                    hostState = snackbar,
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(horizontal = 12.dp, vertical = 6.dp)
-                )
             }
         }
     }
@@ -655,20 +768,40 @@ private fun AkhmApp(core: AkhmCore) {
             Column(modifier = Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("Attach to Context", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedButton(modifier = Modifier.weight(1f), onClick = {
-                        showAttachSheet = false; pendingAttachKind = "IMAGE"; attachPicker.launch(arrayOf("image/*"))
-                    }) { Icon(Icons.Default.Image, null); Spacer(Modifier.width(6.dp)); Text("Vision Image") }
-                    OutlinedButton(modifier = Modifier.weight(1f), onClick = {
-                        showAttachSheet = false; pendingAttachKind = "PDF"; attachPicker.launch(arrayOf("application/pdf"))
-                    }) { Icon(Icons.Default.Description, null); Spacer(Modifier.width(6.dp)); Text("PDF Doc") }
+                    OutlinedButton(
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            showAttachSheet = false
+                            pendingAttachKind = "IMAGE"
+                            attachPicker.launch(arrayOf("image/*"))
+                        }
+                    ) { Icon(Icons.Default.Image, null); Spacer(Modifier.width(6.dp)); Text("Image") }
+                    OutlinedButton(
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            showAttachSheet = false
+                            pendingAttachKind = "PDF"
+                            attachPicker.launch(arrayOf("application/pdf"))
+                        }
+                    ) { Icon(Icons.Default.Description, null); Spacer(Modifier.width(6.dp)); Text("PDF") }
                 }
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedButton(modifier = Modifier.weight(1f), onClick = {
-                        showAttachSheet = false; pendingAttachKind = "DOCX"; attachPicker.launch(arrayOf("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "*/*"))
-                    }) { Icon(Icons.Default.Description, null); Spacer(Modifier.width(6.dp)); Text("DOCX File") }
-                    OutlinedButton(modifier = Modifier.weight(1f), onClick = {
-                        showAttachSheet = false; pendingAttachKind = "TXT"; attachPicker.launch(arrayOf("text/*", "*/*"))
-                    }) { Icon(Icons.Default.Description, null); Spacer(Modifier.width(6.dp)); Text("TXT / Code") }
+                    OutlinedButton(
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            showAttachSheet = false
+                            pendingAttachKind = "DOCX"
+                            attachPicker.launch(arrayOf("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "*/*"))
+                        }
+                    ) { Icon(Icons.Default.Description, null); Spacer(Modifier.width(6.dp)); Text("DOCX") }
+                    OutlinedButton(
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            showAttachSheet = false
+                            pendingAttachKind = "TXT"
+                            attachPicker.launch(arrayOf("text/*", "*/*"))
+                        }
+                    ) { Icon(Icons.Default.Description, null); Spacer(Modifier.width(6.dp)); Text("TXT / Code") }
                 }
                 Spacer(Modifier.height(12.dp))
             }
@@ -680,8 +813,9 @@ private fun AkhmApp(core: AkhmCore) {
 private fun ChatTab(
     messages: List<ChatMessage>,
     generating: Boolean,
+    llmLoading: Boolean,
     streamingRaw: String,
-    streamingStartsInThink: Boolean,
+    expectOpenThink: Boolean,
     inputText: String,
     onInputChange: (String) -> Unit,
     attachments: List<ChatAttachment>,
@@ -695,57 +829,68 @@ private fun ChatTab(
     onRegenerate: (ChatMessage) -> Unit
 ) {
     val listState = rememberLazyListState()
-    val isAtBottom by remember {
-        derivedStateOf {
-            val total = listState.layoutInfo.totalItemsCount
+
+    LaunchedEffect(messages.size, streamingRaw.length) {
+        val total = listState.layoutInfo.totalItemsCount
+        if (total > 0) {
             val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            total == 0 || lastVisible >= total - 2
-        }
-    }
-
-    LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty() || generating) {
-            listState.animateScrollToItem((messages.size + if (generating) 1 else 0).coerceAtLeast(1) - 1)
-        }
-    }
-
-    LaunchedEffect(streamingRaw.length) {
-        if (generating && isAtBottom) {
-            val target = (messages.size + 1).coerceAtLeast(1) - 1
-            listState.scrollToItem(target)
+            val nearBottom = (total - 1 - lastVisible) <= 2 || messages.size <= 2
+            if (nearBottom) {
+                listState.scrollToItem(total - 1)
+            }
         }
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
+        if (llmLoading) {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+        }
         LazyColumn(
             state = listState,
             modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(14.dp),
+            contentPadding = PaddingValues(12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            if (messages.isEmpty() && !generating) {
+                item {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                        modifier = Modifier.fillMaxWidth().padding(top = 24.dp)
+                    ) {
+                        Column(modifier = Modifier.padding(18.dp)) {
+                            Text("Ready for Offline AI", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                "Tap the model selector at the top to switch GGUF models, attach images or PDF/DOCX/TXT files, or open Studio for offline image generation.",
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                        }
+                    }
+                }
+            }
             items(messages, key = { it.id }) { msg ->
                 MessageBubble(
                     msg = msg,
                     isStreaming = false,
-                    onCopy = onCopy,
-                    onShare = onShare,
-                    onEdit = onEdit,
-                    onRegenerate = onRegenerate
+                    onCopy = { onCopy(msg.content) },
+                    onShare = { onShare(msg.content) },
+                    onEdit = { onEdit(msg) },
+                    onRegenerate = { onRegenerate(msg) }
                 )
             }
             if (generating) {
-                item(key = "streaming") {
-                    val split = AkhmValidators.splitThinkingBlocks(streamingRaw, assumeOpenThink = streamingStartsInThink)
+                item {
+                    val split = AkhmValidators.splitThinkingBlocks(streamingRaw, expectOpenThink)
                     MessageBubble(
                         msg = ChatMessage(
                             conversationId = 0,
                             role = "assistant",
-                            content = split.answer,
+                            content = split.answer.ifBlank { if (split.thinking.isBlank()) "Thinking..." else "" },
                             thinking = split.thinking
                         ),
                         isStreaming = true,
-                        onCopy = onCopy,
-                        onShare = onShare,
+                        onCopy = {},
+                        onShare = {},
                         onEdit = {},
                         onRegenerate = {}
                     )
@@ -761,51 +906,33 @@ private fun ChatTab(
             ) {
                 items(attachments) { att ->
                     if (att.kind == "IMAGE" && att.localPath.isNotBlank()) {
-                        val thumb = remember(att.localPath) { loadSampledBitmap(att.localPath, 160) }
+                        val thumb = remember(att.localPath) { decodeThumbSafe(att.localPath, 160) }
                         Box(modifier = Modifier.size(64.dp)) {
                             if (thumb != null) {
                                 Image(
                                     bitmap = thumb.asImageBitmap(),
                                     contentDescription = att.name,
                                     contentScale = ContentScale.Crop,
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .clip(RoundedCornerShape(10.dp))
+                                    modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(10.dp))
                                 )
-                            } else {
-                                Surface(
-                                    color = MaterialTheme.colorScheme.surfaceVariant,
-                                    shape = RoundedCornerShape(10.dp),
-                                    modifier = Modifier.fillMaxSize()
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Icon(Icons.Default.Image, contentDescription = null)
-                                    }
-                                }
                             }
                             Surface(
-                                color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.7f),
-                                shape = CircleShape,
+                                color = Color.Black.copy(alpha = 0.65f),
+                                shape = RoundedCornerShape(999.dp),
                                 modifier = Modifier
                                     .align(Alignment.TopEnd)
-                                    .padding(2.dp)
+                                    .padding(3.dp)
                                     .size(20.dp)
                                     .clickable { onRemoveAttachment(att) }
                             ) {
-                                Icon(
-                                    Icons.Default.Close,
-                                    contentDescription = "Remove",
-                                    tint = Color.White,
-                                    modifier = Modifier.padding(3.dp)
-                                )
+                                Icon(Icons.Default.Close, contentDescription = "Remove", tint = Color.White, modifier = Modifier.padding(2.dp))
                             }
                         }
                     } else {
                         AssistChip(
                             onClick = { onRemoveAttachment(att) },
-                            leadingIcon = { Icon(Icons.Default.Description, null, modifier = Modifier.size(16.dp)) },
                             label = { Text("[${att.kind}] ${att.name}", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                            trailingIcon = { Icon(Icons.Default.Close, null, modifier = Modifier.size(16.dp)) }
+                            trailingIcon = { Icon(Icons.Default.Close, contentDescription = "Remove", modifier = Modifier.size(16.dp)) }
                         )
                     }
                 }
@@ -813,26 +940,30 @@ private fun ChatTab(
         }
 
         Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            IconButton(onClick = onOpenAttach) {
-                Icon(Icons.Default.AttachFile, contentDescription = "Attach file")
+            IconButton(onClick = onOpenAttach, enabled = !generating) {
+                Icon(Icons.Default.AttachFile, contentDescription = "Attach file or image")
             }
             OutlinedTextField(
                 value = inputText,
                 onValueChange = onInputChange,
-                placeholder = { Text("Message AKHM...") },
                 modifier = Modifier.weight(1f),
+                placeholder = { Text("Message AKHM...") },
                 maxLines = 4,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                keyboardActions = KeyboardActions(onSend = { onSend() })
+                keyboardActions = KeyboardActions(onSend = { if (!generating) onSend() })
             )
             Spacer(Modifier.width(6.dp))
             if (generating) {
-                IconButton(onClick = onStop) { Icon(Icons.Default.Stop, contentDescription = "Stop", tint = MaterialTheme.colorScheme.error) }
+                IconButton(onClick = onStop) {
+                    Icon(Icons.Default.Stop, contentDescription = "Stop generation", tint = MaterialTheme.colorScheme.error)
+                }
             } else {
-                IconButton(onClick = onSend) { Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send", tint = MaterialTheme.colorScheme.primary) }
+                IconButton(onClick = onSend) {
+                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send", tint = MaterialTheme.colorScheme.primary)
+                }
             }
         }
     }
@@ -842,115 +973,79 @@ private fun ChatTab(
 private fun MessageBubble(
     msg: ChatMessage,
     isStreaming: Boolean,
-    onCopy: (String) -> Unit,
-    onShare: (String) -> Unit,
-    onEdit: (ChatMessage) -> Unit,
-    onRegenerate: (ChatMessage) -> Unit
+    onCopy: () -> Unit,
+    onShare: () -> Unit,
+    onEdit: () -> Unit,
+    onRegenerate: () -> Unit
 ) {
     val isUser = msg.role == "user"
     var showThink by remember(msg.id) { mutableStateOf(false) }
-    val bg = if (isUser) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant
-    val images = remember(msg.imagePaths) { msg.imagePathList() }
-    val fileLabels = remember(msg.attachmentsSummary) {
-        msg.attachmentsSummary.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
-    }
+    val ctx = LocalContext.current
 
     Column(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = if (isUser) Alignment.End else Alignment.Start
     ) {
         Surface(
-            color = bg,
+            color = if (isUser) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
             shape = RoundedCornerShape(16.dp),
             modifier = Modifier.fillMaxWidth(0.92f)
         ) {
-            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                // Real image thumbnails inside user bubble
-                if (images.isNotEmpty()) {
+            Column(modifier = Modifier.padding(12.dp)) {
+                if (msg.imagePaths.isNotEmpty()) {
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(images) { imgPath ->
-                            val bmp = remember(imgPath) { loadSampledBitmap(imgPath, 480) }
+                        items(msg.imagePaths) { path ->
+                            val bmp = remember(path) { decodeThumbSafe(path, 480) }
                             if (bmp != null) {
                                 Image(
                                     bitmap = bmp.asImageBitmap(),
                                     contentDescription = "Attached image",
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier
-                                        .size(width = 160.dp, height = 140.dp)
+                                        .size(160.dp)
                                         .clip(RoundedCornerShape(12.dp))
                                 )
-                            } else {
-                                Surface(
-                                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.35f),
-                                    shape = RoundedCornerShape(10.dp)
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        Icon(Icons.Default.Image, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Text(File(imgPath).name, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    }
-                                }
                             }
                         }
                     }
+                    Spacer(Modifier.height(8.dp))
                 }
-
-                // Clean file pills inside user bubble (never raw 16k text dump)
-                if (fileLabels.isNotEmpty()) {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        fileLabels.forEach { label ->
-                            Surface(
-                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.35f),
-                                shape = RoundedCornerShape(8.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Icon(Icons.Default.Description, contentDescription = null, modifier = Modifier.size(15.dp), tint = MaterialTheme.colorScheme.primary)
-                                    Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
-                            }
-                        }
+                if (msg.attachmentsSummary.isNotBlank() && msg.imagePaths.isEmpty()) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.55f),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text(
+                            text = msg.attachmentsSummary,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
                     }
+                    Spacer(Modifier.height(6.dp))
                 }
-
-                // Collapsible Thought Process pill (collapsed by default)
-                if (!isUser && (msg.thinking.isNotBlank() || (isStreaming && msg.content.isBlank()))) {
-                    val activelyThinking = isStreaming && msg.content.isBlank()
+                if (msg.thinking.isNotBlank()) {
                     Surface(
                         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.55f),
                         shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable(enabled = msg.thinking.isNotBlank()) { showThink = !showThink }
+                        modifier = Modifier.fillMaxWidth().clickable { showThink = !showThink }
                     ) {
-                        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
+                        Column(modifier = Modifier.padding(8.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
-                                    text = if (activelyThinking) "Thinking..." else "Thought process",
+                                    text = if (isStreaming && msg.content.isBlank()) "Thinking..." else "Thought process",
                                     style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    fontWeight = FontWeight.SemiBold
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.weight(1f)
                                 )
-                                if (msg.thinking.isNotBlank()) {
-                                    Icon(
-                                        imageVector = if (showThink) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                                        contentDescription = "Toggle reasoning",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
+                                Icon(
+                                    imageVector = if (showThink) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
                             }
-                            AnimatedVisibility(visible = showThink && msg.thinking.isNotBlank()) {
+                            AnimatedVisibility(visible = showThink) {
                                 Text(
                                     text = msg.thinking,
                                     style = MaterialTheme.typography.bodySmall,
@@ -960,138 +1055,62 @@ private fun MessageBubble(
                             }
                         }
                     }
+                    if (msg.content.isNotBlank()) Spacer(Modifier.height(8.dp))
                 }
-
-                // Clean message body (Markdown for assistant, plain text for user)
                 if (msg.content.isNotBlank()) {
                     if (isUser) {
-                        Text(msg.content, style = MaterialTheme.typography.bodyMedium)
+                        Text(text = msg.content, style = MaterialTheme.typography.bodyMedium)
                     } else {
-                        MarkdownMessage(text = msg.content, onCopyCode = onCopy)
+                        MarkdownMessageText(
+                            text = msg.content,
+                            onCopyCode = { code -> copyToClipboard(ctx, code) }
+                        )
                     }
                 }
-
                 if (msg.tps > 0f) {
+                    Spacer(Modifier.height(6.dp))
                     Text(
-                        "${"%.1f".format(msg.tps)} tok/s",
+                        text = "${"%.1f".format(msg.tps)} tok/s",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.SemiBold
                     )
                 }
             }
         }
-        if (msg.id > 0L) {
+        if (!isStreaming) {
             Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                IconButton(onClick = { onCopy(msg.content) }, modifier = Modifier.size(32.dp)) { Icon(Icons.Default.ContentCopy, "Copy", modifier = Modifier.size(16.dp)) }
-                IconButton(onClick = { onShare(msg.content) }, modifier = Modifier.size(32.dp)) { Icon(Icons.Default.Share, "Share", modifier = Modifier.size(16.dp)) }
+                IconButton(onClick = onCopy, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Default.ContentCopy, contentDescription = "Copy", modifier = Modifier.size(16.dp))
+                }
+                IconButton(onClick = onShare, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Default.Share, contentDescription = "Share", modifier = Modifier.size(16.dp))
+                }
                 if (isUser) {
-                    IconButton(onClick = { onEdit(msg) }, modifier = Modifier.size(32.dp)) { Icon(Icons.Default.Edit, "Edit", modifier = Modifier.size(16.dp)) }
+                    IconButton(onClick = onEdit, modifier = Modifier.size(32.dp)) {
+                        Icon(Icons.Default.Edit, contentDescription = "Edit & continue", modifier = Modifier.size(16.dp))
+                    }
                 } else {
-                    IconButton(onClick = { onRegenerate(msg) }, modifier = Modifier.size(32.dp)) { Icon(Icons.Default.Refresh, "Regenerate", modifier = Modifier.size(16.dp)) }
+                    IconButton(onClick = onRegenerate, modifier = Modifier.size(32.dp)) {
+                        Icon(Icons.Default.Refresh, contentDescription = "Regenerate", modifier = Modifier.size(16.dp))
+                    }
                 }
             }
         }
-    }
-}
-
-// --- Zero-Dependency Lightweight Markdown & Code-Block Renderer ---
-
-private data class MdSegment(val isCode: Boolean, val lang: String, val text: String)
-
-private fun splitMarkdownSegments(raw: String): List<MdSegment> {
-    val out = mutableListOf<MdSegment>()
-    val regex = Regex("```([a-zA-Z0-9_+.-]*)\\n?([\\s\\S]*?)```")
-    var cursor = 0
-    for (m in regex.findAll(raw)) {
-        if (m.range.first > cursor) {
-            val before = raw.substring(cursor, m.range.first).trim()
-            if (before.isNotEmpty()) out.add(MdSegment(false, "", before))
-        }
-        out.add(MdSegment(true, m.groupValues[1].trim(), m.groupValues[2].trimEnd()))
-        cursor = m.range.last + 1
-    }
-    if (cursor < raw.length) {
-        val tail = raw.substring(cursor).trim()
-        if (tail.isNotEmpty()) out.add(MdSegment(false, "", tail))
-    }
-    return out
-}
-
-private fun formatInlineMarkdown(text: String, codeBg: Color): AnnotatedString = buildAnnotatedString {
-    val lines = text.lines()
-    lines.forEachIndexed { idx, rawLine ->
-        var line = rawLine
-        val headingLevel = when {
-            line.startsWith("### ") -> { line = line.removePrefix("### "); 3 }
-            line.startsWith("## ") -> { line = line.removePrefix("## "); 2 }
-            line.startsWith("# ") -> { line = line.removePrefix("# "); 1 }
-            else -> 0
-        }
-        if (headingLevel > 0) {
-            val size = when (headingLevel) {
-                1 -> 18.sp
-                2 -> 16.sp
-                else -> 15.sp
-            }
-            withStyle(SpanStyle(fontWeight = FontWeight.Bold, fontSize = size)) {
-                appendStyledInline(line, codeBg)
-            }
-        } else {
-            val bulletTrimmed = line.trimStart()
-            if (bulletTrimmed.startsWith("- ") || bulletTrimmed.startsWith("* ")) {
-                append("  • ")
-                appendStyledInline(bulletTrimmed.drop(2), codeBg)
-            } else {
-                appendStyledInline(line, codeBg)
-            }
-        }
-        if (idx < lines.lastIndex) append('\n')
-    }
-}
-
-private fun AnnotatedString.Builder.appendStyledInline(line: String, codeBg: Color) {
-    val tokenRegex = Regex("(`[^`]+`|\\*\\*[^*]+\\*\\*|\\*[^*]+\\*)")
-    var cursor = 0
-    for (m in tokenRegex.findAll(line)) {
-        if (m.range.first > cursor) {
-            append(line.substring(cursor, m.range.first))
-        }
-        val tok = m.value
-        when {
-            tok.startsWith("`") && tok.endsWith("`") && tok.length >= 2 -> {
-                withStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = codeBg, fontSize = 13.sp)) {
-                    append(" ${tok.substring(1, tok.length - 1)} ")
-                }
-            }
-            tok.startsWith("**") && tok.endsWith("**") && tok.length >= 4 -> {
-                withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
-                    append(tok.substring(2, tok.length - 2))
-                }
-            }
-            tok.startsWith("*") && tok.endsWith("*") && tok.length >= 2 -> {
-                withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
-                    append(tok.substring(1, tok.length - 1))
-                }
-            }
-            else -> append(tok)
-        }
-        cursor = m.range.last + 1
-    }
-    if (cursor < line.length) {
-        append(line.substring(cursor))
     }
 }
 
 @Composable
-private fun MarkdownMessage(text: String, onCopyCode: (String) -> Unit) {
-    val segments = remember(text) { splitMarkdownSegments(text) }
-    val codeBg = MaterialTheme.colorScheme.surface.copy(alpha = 0.65f)
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        segments.forEach { seg ->
-            if (seg.isCode) {
+private fun MarkdownMessageText(text: String, onCopyCode: (String) -> Unit) {
+    val parts = remember(text) { text.split("```") }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        parts.forEachIndexed { idx, segment ->
+            if (idx % 2 == 1) {
+                val firstNewline = segment.indexOf('\n')
+                val lang = if (firstNewline in 1..16) segment.substring(0, firstNewline).trim() else ""
+                val code = if (firstNewline != -1) segment.substring(firstNewline + 1).trimEnd() else segment.trim()
                 Surface(
-                    color = Color(0xFF0F172A),
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
                     shape = RoundedCornerShape(10.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
@@ -1102,31 +1121,60 @@ private fun MarkdownMessage(text: String, onCopyCode: (String) -> Unit) {
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = seg.lang.ifBlank { "code" },
+                                text = lang.ifBlank { "code" },
                                 style = MaterialTheme.typography.labelSmall,
-                                color = Color(0xFF94A3B8),
-                                fontFamily = FontFamily.Monospace
+                                color = MaterialTheme.colorScheme.primary
                             )
-                            IconButton(
-                                onClick = { onCopyCode(seg.text) },
-                                modifier = Modifier.size(26.dp)
-                            ) {
-                                Icon(Icons.Default.ContentCopy, "Copy code", tint = Color(0xFFCBD5E1), modifier = Modifier.size(14.dp))
-                            }
+                            Text(
+                                text = "Copy",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.clickable { onCopyCode(code) }
+                            )
                         }
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            text = seg.text,
-                            color = Color(0xFFE2E8F0),
+                            text = code,
                             fontFamily = FontFamily.Monospace,
-                            fontSize = 12.sp,
+                            style = MaterialTheme.typography.bodySmall,
                             modifier = Modifier.horizontalScroll(rememberScrollState())
                         )
                     }
                 }
-            } else {
-                val styled = remember(seg.text, codeBg) { formatInlineMarkdown(seg.text, codeBg) }
-                Text(styled, style = MaterialTheme.typography.bodyMedium)
+            } else if (segment.isNotBlank()) {
+                val codeBg = MaterialTheme.colorScheme.surface.copy(alpha = 0.65f)
+                val annotated = remember(segment, codeBg) {
+                    buildAnnotatedString {
+                        val trimmed = segment.trim()
+                        var i = 0
+                        while (i < trimmed.length) {
+                            if (trimmed.startsWith("**", i)) {
+                                val end = trimmed.indexOf("**", i + 2)
+                                if (end != -1) {
+                                    withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+                                        append(trimmed.substring(i + 2, end))
+                                    }
+                                    i = end + 2
+                                    continue
+                                }
+                            }
+                            if (trimmed[i] == '`') {
+                                val end = trimmed.indexOf('`', i + 1)
+                                if (end != -1) {
+                                    withStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = codeBg)) {
+                                        append(trimmed.substring(i + 1, end))
+                                    }
+                                    i = end + 1
+                                    continue
+                                }
+                            }
+                            append(trimmed[i])
+                            i++
+                        }
+                    }
+                }
+                Text(text = annotated, style = MaterialTheme.typography.bodyMedium)
             }
         }
     }
@@ -1136,93 +1184,115 @@ private fun MarkdownMessage(text: String, onCopyCode: (String) -> Unit) {
 private fun ModelsTab(
     models: List<LocalModel>,
     activeLlm: LocalModel?,
-    visionLoaded: Boolean,
+    hasVision: Boolean,
     llmLoading: Boolean,
     settings: InferenceSettings,
     deviceHealth: DeviceHealth,
+    core: AkhmCore,
     onSettingsChange: (InferenceSettings) -> Unit,
     onImport: (String) -> Unit,
-    onPairMmproj: (LocalModel, String) -> Unit,
     onLoadLlm: (LocalModel) -> Unit,
+    onPairMmproj: (LocalModel, String) -> Unit,
     onDeleteModel: (LocalModel) -> Unit
 ) {
-    val mmprojModels = remember(models) { models.filter { it.type == "MMPROJ" } }
+    val mmprojs = remember(models) { models.filter { it.type == "MMPROJ" } }
 
     Column(
-        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        val usedMb = (deviceHealth.totalRamMb - deviceHealth.availRamMb).coerceAtLeast(0)
-        val frac = if (deviceHealth.totalRamMb > 0) (usedMb.toFloat() / deviceHealth.totalRamMb).coerceIn(0f, 1f) else 0f
         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
             Column(modifier = Modifier.padding(14.dp)) {
-                Text("RAM Budget (8 GB LMKD Guard)", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                Text("RAM Budget (8 GB LMKD Guard)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(4.dp))
                 Text("${deviceHealth.availRamMb} MB free of ${deviceHealth.totalRamMb} MB total", style = MaterialTheme.typography.bodySmall)
                 Spacer(Modifier.height(6.dp))
-                LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth())
+                val usedFrac = if (deviceHealth.totalRamMb > 0) 1f - (deviceHealth.availRamMb.toFloat() / deviceHealth.totalRamMb.toFloat()) else 0f
+                LinearProgressIndicator(progress = { usedFrac.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
             }
         }
 
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(modifier = Modifier.weight(1f), onClick = { onImport("GGUF") }) { Text("Import GGUF") }
-            OutlinedButton(modifier = Modifier.weight(1f), onClick = { onImport("MMPROJ") }) { Text("Vision mmproj") }
+            Button(onClick = { onImport("GGUF") }, modifier = Modifier.weight(1f)) { Text("Import GGUF") }
+            OutlinedButton(onClick = { onImport("MMPROJ") }, modifier = Modifier.weight(1f)) { Text("Vision mmproj") }
         }
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(modifier = Modifier.weight(1f), onClick = { onImport("SD_CHECKPOINT") }) { Text("SD Checkpoint") }
-            OutlinedButton(modifier = Modifier.weight(1f), onClick = { onImport("SD_ZIP") }) { Text("SD ZIP Package") }
+            OutlinedButton(onClick = { onImport("SD_CHECKPOINT") }, modifier = Modifier.weight(1f)) { Text("SD Checkpoint") }
+            OutlinedButton(onClick = { onImport("SD_ZIP") }, modifier = Modifier.weight(1f)) { Text("SD ZIP Package") }
         }
 
-        if (llmLoading) {
-            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-        }
+        if (llmLoading) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
 
         Text("Imported Models (${models.size})", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
         models.forEach { m ->
-            var showMmprojMenu by remember(m.id) { mutableStateOf(false) }
-            val resolvedMmproj = remember(m, models) {
-                if (m.type == "GGUF") AkhmValidators.resolveMmprojForModel(m, models) else ""
-            }
-            val mmprojLabel = when {
-                m.mmprojPath.isNotBlank() -> "Vision: ${File(m.mmprojPath).name}"
-                resolvedMmproj.isNotBlank() -> "Vision (auto): ${File(resolvedMmproj).name}"
-                else -> "Vision: None"
-            }
+            var showPairMenu by remember(m.id) { mutableStateOf(false) }
+            val resolvedPath = if (m.type == "GGUF") core.resolveMmprojPath(m, models) else ""
+            val pairedName = mmprojs.firstOrNull { it.path == resolvedPath }?.name
 
             Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(modifier = Modifier.padding(12.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(m.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text("${m.type} · ${m.sizeBytes / (1024 * 1024)} MB", style = MaterialTheme.typography.bodySmall)
+                            Text("${m.type} • ${m.sizeBytes / (1024 * 1024)} MB", style = MaterialTheme.typography.bodySmall)
                         }
                         if (m.type == "GGUF") {
+                            val isActive = activeLlm?.id == m.id
                             TextButton(onClick = { onLoadLlm(m) }, enabled = !llmLoading) {
-                                val isLoaded = activeLlm?.id == m.id
-                                Text(if (isLoaded && visionLoaded) "Loaded + VL" else if (isLoaded) "Reload" else "Load")
-                            }
-                        }
-                        IconButton(onClick = { onDeleteModel(m) }) { Icon(Icons.Default.Delete, "Delete") }
-                    }
-                    if (m.type == "GGUF" && mmprojModels.isNotEmpty()) {
-                        Box {
-                            AssistChip(
-                                onClick = { showMmprojMenu = true },
-                                leadingIcon = { Icon(Icons.Default.Visibility, null, modifier = Modifier.size(16.dp)) },
-                                label = { Text(mmprojLabel, maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                            )
-                            DropdownMenu(expanded = showMmprojMenu, onDismissRequest = { showMmprojMenu = false }) {
-                                DropdownMenuItem(
-                                    text = { Text("Auto-detect mmproj") },
-                                    onClick = {
-                                        showMmprojMenu = false
-                                        onPairMmproj(m, "")
+                                Text(
+                                    when {
+                                        isActive && hasVision -> "Loaded + VL"
+                                        isActive -> "Reload"
+                                        else -> "Load"
                                     }
                                 )
-                                mmprojModels.forEach { mp ->
+                            }
+                        }
+                        IconButton(onClick = { onDeleteModel(m) }) {
+                            Icon(Icons.Default.Delete, contentDescription = "Delete model")
+                        }
+                    }
+                    if (m.type == "GGUF" && mmprojs.isNotEmpty()) {
+                        Spacer(Modifier.height(6.dp))
+                        Box {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.fillMaxWidth().clickable { showPairMenu = true }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(Icons.Default.Visibility, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        text = when {
+                                            m.mmprojPath == "NONE" -> "Vision: Disabled (tap to pair)"
+                                            pairedName != null && m.mmprojPath.isBlank() -> "Vision (auto): $pairedName"
+                                            pairedName != null -> "Vision: $pairedName"
+                                            else -> "Vision: None"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                            DropdownMenu(expanded = showPairMenu, onDismissRequest = { showPairMenu = false }) {
+                                DropdownMenuItem(
+                                    text = { Text("Disable Vision (Text-Only)") },
+                                    onClick = {
+                                        showPairMenu = false
+                                        onPairMmproj(m, "NONE")
+                                    }
+                                )
+                                mmprojs.forEach { mp ->
                                     DropdownMenuItem(
                                         text = { Text(mp.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                         onClick = {
-                                            showMmprojMenu = false
+                                            showPairMenu = false
                                             onPairMmproj(m, mp.path)
                                         }
                                     )
@@ -1236,17 +1306,18 @@ private fun ModelsTab(
 
         HorizontalDivider()
         Text("Inference Parameters (Auto-Saved)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-        LabeledSlider("Temperature", settings.temp, 0f..1.5f) { onSettingsChange(settings.copy(temp = it)) }
+        LabeledSlider("Temperature", settings.temp, 0.0f..1.5f) { onSettingsChange(settings.copy(temp = it)) }
         LabeledSlider("Top-P", settings.topP, 0.1f..1.0f) { onSettingsChange(settings.copy(topP = it)) }
-        LabeledSlider("Top-K", settings.topK.toFloat(), 1f..100f, intFmt = true) { onSettingsChange(settings.copy(topK = it.roundToInt())) }
+        LabeledSlider("Top-K", settings.topK.toFloat(), 0f..100f, intFmt = true) { onSettingsChange(settings.copy(topK = it.roundToInt())) }
         LabeledSlider("Repeat Penalty", settings.repeatPenalty, 1.0f..1.5f) { onSettingsChange(settings.copy(repeatPenalty = it)) }
-        LabeledSlider("Context Length", settings.nCtx.toFloat(), 1024f..8192f, intFmt = true) { onSettingsChange(settings.copy(nCtx = (it / 512f).roundToInt() * 512)) }
+        LabeledSlider("Context Length", settings.nCtx.toFloat(), 1024f..8192f, intFmt = true) { onSettingsChange(settings.copy(nCtx = (it.roundToInt() / 512) * 512)) }
+        LabeledSlider("Max Output Tokens", settings.maxTokens.toFloat(), 128f..2048f, intFmt = true) { onSettingsChange(settings.copy(maxTokens = (it.roundToInt() / 64) * 64)) }
 
         LabeledSwitch("KV Cache Q8_0 + Flash Attention", settings.kvQ8) { onSettingsChange(settings.copy(kvQ8 = it)) }
-        LabeledSwitch("Memory-Mapped Loading (mmap)", settings.useMmap) { onSettingsChange(settings.copy(useMmap = it)) }
+        LabeledSwitch("Use mmap Fast Loading", settings.useMmap) { onSettingsChange(settings.copy(useMmap = it)) }
         LabeledSwitch(
-            if (deviceHealth.vulkanEligible) "Vulkan GPU Offload (Vulkan 1.3)" else "Vulkan Disabled (Requires Vulkan 1.3)",
-            settings.useVulkan && deviceHealth.vulkanEligible,
+            label = if (deviceHealth.vulkanEligible) "Vulkan GPU Offload (Vulkan 1.3)" else "Vulkan GPU Offload (Locked: ${deviceHealth.vulkanVersionLabel})",
+            checked = settings.useVulkan && deviceHealth.vulkanEligible,
             enabled = deviceHealth.vulkanEligible
         ) { onSettingsChange(settings.copy(useVulkan = it)) }
     }
@@ -1260,70 +1331,77 @@ private fun StudioTab(
     onPromptChange: (String) -> Unit,
     negPrompt: String,
     onNegPromptChange: (String) -> Unit,
-    lcmMode: Boolean,
-    onLcmToggle: (Boolean) -> Unit,
+    width: Int,
+    height: Int,
+    onResChange: (Int, Int) -> Unit,
     steps: Int,
     onStepsChange: (Int) -> Unit,
     cfg: Float,
     onCfgChange: (Float) -> Unit,
-    resIndex: Int,
-    onResChange: (Int) -> Unit,
-    seed: Long,
-    onSeedChange: (Long) -> Unit,
-    running: Boolean,
-    progressStep: Int,
-    progressTotal: Int,
-    onGenerate: () -> Unit,
+    seed: String,
+    onSeedChange: (String) -> Unit,
+    lcmMode: Boolean,
+    onLcmToggle: (Boolean) -> Unit,
+    generating: Boolean,
+    stepCur: Int,
+    stepTotal: Int,
+    onGenerate: (LocalModel, LocalModel?, LocalModel?, LocalModel?) -> Unit,
     onCancel: () -> Unit
 ) {
-    val hasCkpt = models.any { it.type == "SD_CHECKPOINT" }
+    val ckpts = models.filter { it.type == "SD_CHECKPOINT" }
+    val vae = models.firstOrNull { it.type == "SD_VAE" }
+    val taesd = models.firstOrNull { it.type == "SD_TAESD" }
+    val lora = models.firstOrNull { it.type == "SD_LORA" }
+    val selectedCkpt = ckpts.firstOrNull()
+
     Column(
-        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Text("Local Image Studio (SD 1.5)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        Text("Local Image Studio (stable-diffusion.cpp)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
         Text(
-            if (hasCkpt) "RAM Guard active: LLM automatically unloads before SD allocation."
-            else "Import an SD 1.5 .safetensors/.ckpt/.gguf or validated ZIP in the Models tab.",
+            text = selectedCkpt?.let { "Checkpoint: ${it.name}" } ?: "Import an SD 1.5 .safetensors, .ckpt, or .gguf in Models first.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-        OutlinedTextField(value = prompt, onValueChange = onPromptChange, label = { Text("Prompt") }, minLines = 2, modifier = Modifier.fillMaxWidth())
-        OutlinedTextField(value = negPrompt, onValueChange = onNegPromptChange, label = { Text("Negative Prompt") }, minLines = 2, modifier = Modifier.fillMaxWidth())
 
-        LabeledSwitch("4-Step LCM + TAESD Fast Preset", lcmMode, onToggle = onLcmToggle)
-        LabeledSlider("Steps", steps.toFloat(), 1f..30f, intFmt = true) { onStepsChange(it.roundToInt()) }
-        LabeledSlider("CFG Scale", cfg, 1.0f..12.0f) { onCfgChange(it) }
+        OutlinedTextField(value = prompt, onValueChange = onPromptChange, label = { Text("Prompt") }, modifier = Modifier.fillMaxWidth(), minLines = 2)
+        OutlinedTextField(value = negPrompt, onValueChange = onNegPromptChange, label = { Text("Negative Prompt") }, modifier = Modifier.fillMaxWidth())
+
+        LabeledSwitch("4-Step LCM Fast Mode (Recommended for 8 GB Phones)", lcmMode, onToggle = onLcmToggle)
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("512×512", "512×768", "768×512").forEachIndexed { i, label ->
-                FilterChip(selected = resIndex == i, onClick = { onResChange(i) }, label = { Text(label) })
-            }
+            FilterChip(selected = width == 384 && height == 384, onClick = { onResChange(384, 384) }, label = { Text("384×384") })
+            FilterChip(selected = width == 512 && height == 512, onClick = { onResChange(512, 512) }, label = { Text("512×512") })
+            FilterChip(selected = width == 512 && height == 768, onClick = { onResChange(512, 768) }, label = { Text("512×768") })
         }
-        OutlinedTextField(
-            value = seed.toString(),
-            onValueChange = { it.toLongOrNull()?.let(onSeedChange) },
-            label = { Text("Seed") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth()
-        )
 
-        if (running) {
-            val p = if (progressTotal > 0) progressStep.toFloat() / progressTotal else 0f
-            LinearProgressIndicator(progress = { p.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
-            Text("Sampling step $progressStep / $progressTotal...", style = MaterialTheme.typography.bodySmall)
+        LabeledSlider("Sampling Steps", steps.toFloat(), 1f..30f, intFmt = true) { onStepsChange(it.roundToInt()) }
+        LabeledSlider("CFG Scale", cfg, 1.0f..12.0f) { onCfgChange(it) }
+        OutlinedTextField(value = seed, onValueChange = onSeedChange, label = { Text("Seed (-1 for random)") }, modifier = Modifier.fillMaxWidth())
+
+        if (generating) {
+            Text("Generating step $stepCur / $stepTotal (LLM unloaded for RAM safety)...", style = MaterialTheme.typography.bodySmall)
+            LinearProgressIndicator(
+                progress = { if (stepTotal > 0) (stepCur.toFloat() / stepTotal.toFloat()).coerceIn(0f, 1f) else 0f },
+                modifier = Modifier.fillMaxWidth()
+            )
             OutlinedButton(onClick = onCancel, modifier = Modifier.fillMaxWidth()) { Text("Cancel Generation") }
         } else {
-            Button(onClick = onGenerate, enabled = hasCkpt && prompt.isNotBlank(), modifier = Modifier.fillMaxWidth()) {
-                Text("Generate Offline Image")
+            Button(
+                onClick = { if (selectedCkpt != null) onGenerate(selectedCkpt, vae, taesd, lora) },
+                enabled = selectedCkpt != null,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Generate Image Offline")
             }
         }
 
         if (gallery.isNotEmpty()) {
             HorizontalDivider()
             Text("Offline Gallery (${gallery.size})", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-            gallery.take(8).forEach { item ->
-                val bmp = remember(item.path) { loadSampledBitmap(item.path, 640) }
+            gallery.forEach { item ->
+                val bmp = remember(item.path) { decodeThumbSafe(item.path, 768) }
                 Card(modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(10.dp)) {
                         if (bmp != null) {
@@ -1331,12 +1409,12 @@ private fun StudioTab(
                                 bitmap = bmp.asImageBitmap(),
                                 contentDescription = item.prompt,
                                 contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxWidth().height(220.dp).clip(RoundedCornerShape(10.dp))
+                                modifier = Modifier.fillMaxWidth().height(260.dp).clip(RoundedCornerShape(12.dp))
                             )
                         }
                         Spacer(Modifier.height(6.dp))
-                        Text(item.prompt, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
-                        Text("${item.width}×${item.height} · ${item.steps} steps · seed ${item.seed}", style = MaterialTheme.typography.labelSmall)
+                        Text(item.prompt, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text("${item.width}×${item.height} • ${item.steps} steps • seed ${item.seed}", style = MaterialTheme.typography.labelSmall)
                     }
                 }
             }
@@ -1345,32 +1423,74 @@ private fun StudioTab(
 }
 
 @Composable
-private fun DeviceGuardTab(health: DeviceHealth, visionLoaded: Boolean, onRefresh: () -> Unit, onCopyDiag: () -> Unit) {
+private fun DeviceGuardTab(
+    health: DeviceHealth,
+    logFolderLabel: String,
+    logPreview: String,
+    onRefresh: () -> Unit,
+    onCopyDiag: () -> Unit,
+    onPickLogFolder: () -> Unit,
+    onCopyLogs: () -> Unit,
+    onClearLogs: () -> Unit
+) {
     Column(
-        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text("Device Guard & Hardware Diagnostics", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-        DiagRow("SoC / Board", health.socLabel)
-        DiagRow("Big-Core Pinning", "${health.bigCoreCount} performance cores of ${health.totalCores} total")
-        DiagRow("RAM Available", "${health.availRamMb} MB free / ${health.totalRamMb} MB total")
-        DiagRow("Vulkan Compute", health.vulkanVersionLabel)
-        DiagRow("Thermal Status", health.thermalLabel)
-        DiagRow("Native Libraries", "LLM=${AkhmNative.llmAvailable} · Vision=$visionLoaded · SD=${AkhmNative.sdAvailable}")
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            OutlinedButton(modifier = Modifier.weight(1f), onClick = onRefresh) { Text("Refresh") }
-            Button(modifier = Modifier.weight(1f), onClick = onCopyDiag) { Text("Copy Diagnostics") }
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                DiagRow("Chipset / SoC", health.socLabel)
+                DiagRow("CPU Cores (Big / Total)", "${health.bigCoreCount} Big / ${health.totalCores} Total")
+                DiagRow("Free / Total RAM", "${health.availRamMb} MB / ${health.totalRamMb} MB")
+                DiagRow("Vulkan Compute", health.vulkanVersionLabel)
+                DiagRow("Thermal Status", health.thermalLabel)
+                DiagRow("LLM Engine", if (AkhmNative.llmAvailable) "Loaded (llama.cpp + KleidiAI + mtmd)" else "Unavailable")
+                DiagRow("Image Engine", if (AkhmNative.sdAvailable) "Loaded (stable-diffusion.cpp)" else "Unavailable")
+            }
+        }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = onRefresh, modifier = Modifier.weight(1f)) { Text("Refresh Telemetry") }
+            OutlinedButton(onClick = onCopyDiag, modifier = Modifier.weight(1f)) { Text("Copy Report") }
+        }
+
+        HorizontalDivider()
+        Text("Global Error & Crash Logger", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Log Directory (akhm_debug_log.txt)", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                Text(logFolderLabel, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Button(onClick = onPickLogFolder, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Default.FolderOpen, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Select Internal Storage Log Folder")
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = onCopyLogs, modifier = Modifier.weight(1f)) { Text("Copy Logs") }
+                    OutlinedButton(onClick = onClearLogs, modifier = Modifier.weight(1f)) { Text("Clear Logs") }
+                }
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = logPreview.takeLast(2500),
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(10.dp).horizontalScroll(rememberScrollState())
+                    )
+                }
+            }
         }
     }
 }
 
 @Composable
 private fun DiagRow(label: String, value: String) {
-    Card(modifier = Modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.padding(12.dp)) {
-            Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(value, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
-        }
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(value, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
     }
 }
 
@@ -1379,30 +1499,35 @@ private fun LabeledSlider(label: String, value: Float, range: ClosedFloatingPoin
     Column {
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(label, style = MaterialTheme.typography.bodyMedium)
-            Text(if (intFmt) value.roundToInt().toString() else "%.2f".format(value), fontWeight = FontWeight.SemiBold)
+            Text(if (intFmt) value.roundToInt().toString() else "${"%.2f".format(value)}", fontWeight = FontWeight.SemiBold)
         }
-        Slider(value = value, onValueChange = onChange, valueRange = range)
+        Slider(value = value.coerceIn(range.start, range.endInclusive), onValueChange = onChange, valueRange = range)
     }
 }
 
 @Composable
 private fun LabeledSwitch(label: String, checked: Boolean, enabled: Boolean = true, onToggle: (Boolean) -> Unit) {
-    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
         Text(label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
         Switch(checked = checked, onCheckedChange = onToggle, enabled = enabled)
     }
 }
 
-private fun loadSampledBitmap(path: String, maxDim: Int): Bitmap? = runCatching {
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeFile(path, bounds)
-    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
-    var sample = 1
-    while (bounds.outWidth / sample > maxDim || bounds.outHeight / sample > maxDim) {
-        sample *= 2
+private fun decodeThumbSafe(path: String, maxDim: Int): Bitmap? {
+    return try {
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, opts)
+        if (opts.outWidth <= 0 || opts.outHeight <= 0) return null
+        val sample = AkhmValidators.computeInSampleSize(opts.outWidth, opts.outHeight, maxDim)
+        BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
+    } catch (oom: OutOfMemoryError) {
+        AkhmLogger.logError("THUMB", "OOM decoding thumbnail $path", oom)
+        null
+    } catch (t: Throwable) {
+        AkhmLogger.logError("THUMB", "Failed decoding thumbnail $path", t)
+        null
     }
-    BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
-}.getOrNull()
+}
 
 private fun copyToClipboard(ctx: Context, text: String) {
     val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
