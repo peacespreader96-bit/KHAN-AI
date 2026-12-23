@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
@@ -66,6 +67,7 @@ object AkhmNative {
     external fun nativeLlmUnload()
     external fun nativeLlmStop(genId: Long)
     external fun nativeLlmHasVision(): Boolean
+    external fun nativeLlmLastError(): String
     external fun nativeLlmFormatChat(
         roles: Array<String>,
         contents: Array<String>,
@@ -578,6 +580,7 @@ class AkhmCore(private val context: Context) {
     fun nextGenId(): Long = genCounter.incrementAndGet()
 
     fun isVisionLoaded(): Boolean = AkhmNative.llmAvailable && AkhmNative.nativeLlmHasVision()
+    fun lastLlmError(): String = if (AkhmNative.llmAvailable) AkhmNative.nativeLlmLastError() else "Native LLM unavailable."
 
     fun loadSettings(): InferenceSettings {
         val def = InferenceSettings()
@@ -773,11 +776,34 @@ class AkhmCore(private val context: Context) {
             when (kind) {
                 "IMAGE" -> {
                     val dir = File(context.filesDir, "vision").apply { mkdirs() }
-                    val ext = name.substringAfterLast('.', "jpg").lowercase().takeIf { it in setOf("jpg", "jpeg", "png", "webp") } ?: "jpg"
-                    val outFile = File(dir, "img_${System.currentTimeMillis()}.$ext")
-                    context.contentResolver.openInputStream(uri)?.use { inp ->
-                        FileOutputStream(outFile).use { inp.copyTo(it) }
-                    } ?: error("Cannot read image.")
+                    val outFile = File(dir, "img_${System.currentTimeMillis()}.jpg")
+                    val rawBytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        ?: error("Cannot read image.")
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
+                    val maxDim = 1024
+                    var sample = 1
+                    while (bounds.outWidth / sample > maxDim || bounds.outHeight / sample > maxDim) {
+                        sample *= 2
+                    }
+                    val decoded = BitmapFactory.decodeByteArray(
+                        rawBytes, 0, rawBytes.size,
+                        BitmapFactory.Options().apply { inSampleSize = sample }
+                    ) ?: error("Unsupported or corrupt image file.")
+                    val finalBmp = if (decoded.width > maxDim || decoded.height > maxDim) {
+                        val scale = maxDim.toFloat() / maxOf(decoded.width, decoded.height)
+                        val w = (decoded.width * scale).toInt().coerceAtLeast(1)
+                        val h = (decoded.height * scale).toInt().coerceAtLeast(1)
+                        Bitmap.createScaledBitmap(decoded, w, h, true).also {
+                            if (it != decoded) decoded.recycle()
+                        }
+                    } else {
+                        decoded
+                    }
+                    FileOutputStream(outFile).use { fos ->
+                        finalBmp.compress(Bitmap.CompressFormat.JPEG, 92, fos)
+                    }
+                    finalBmp.recycle()
                     ChatAttachment(name = name, kind = "IMAGE", localPath = outFile.absolutePath)
                 }
                 "TXT" -> {
