@@ -1,0 +1,664 @@
+#include <jni.h>
+#include <android/log.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  "AKHM", __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "AKHM", __VA_ARGS__)
+
+static std::string jstr_to_std(JNIEnv* env, jstring s) {
+    if (!s) return {};
+    const char* p = env->GetStringUTFChars(s, nullptr);
+    if (!p) return {};
+    std::string out(p);
+    env->ReleaseStringUTFChars(s, p);
+    return out;
+}
+
+// ============================================================================
+// PART 1: LLM + VISION ENGINE (compiled into libakhm_llm.so)
+// ============================================================================
+#ifdef AKHM_BUILD_LLM
+
+#include "llama.h"
+#include "mtmd.h"
+#include "mtmd-helper.h"
+
+namespace {
+
+struct LlmState {
+    std::mutex mtx;
+    llama_model* model = nullptr;
+    llama_context* ctx = nullptr;
+    const llama_vocab* vocab = nullptr;
+    mtmd_context* mtmd = nullptr;
+
+    int n_ctx = 4096;
+    int n_threads = 2;
+    std::vector<llama_token> cached_tokens;
+
+    std::atomic<int64_t> active_gen_id{0};
+    std::atomic<int64_t> cancelled_gen_id{0};
+    std::atomic<bool> unload_requested{false};
+};
+
+LlmState g_llm;
+std::once_flag g_llama_backend_once;
+
+void llm_free_locked() {
+    if (g_llm.mtmd) {
+        mtmd_free(g_llm.mtmd);
+        g_llm.mtmd = nullptr;
+    }
+    if (g_llm.ctx) {
+        llama_free(g_llm.ctx);
+        g_llm.ctx = nullptr;
+    }
+    if (g_llm.model) {
+        llama_model_free(g_llm.model);
+        g_llm.model = nullptr;
+    }
+    g_llm.vocab = nullptr;
+    g_llm.cached_tokens.clear();
+    g_llm.unload_requested.store(false, std::memory_order_release);
+}
+
+bool is_stopped(int64_t gen_id) {
+    return g_llm.unload_requested.load(std::memory_order_acquire) ||
+           g_llm.cancelled_gen_id.load(std::memory_order_acquire) >= gen_id;
+}
+
+std::string fallback_chatml(const std::vector<std::string>& roles,
+                            const std::vector<std::string>& contents,
+                            bool add_ass) {
+    std::string out;
+    out.reserve(1024);
+    for (size_t i = 0; i < roles.size(); ++i) {
+        out += "<|im_start|>" + roles[i] + "\n" + contents[i] + "<|im_end|>\n";
+    }
+    if (add_ass) out += "<|im_start|>assistant\n";
+    return out;
+}
+
+} // namespace
+
+extern "C" {
+
+JNIEXPORT jboolean JNICALL
+Java_com_akhm_app_AkhmNative_nativeLlmLoad(
+    JNIEnv* env, jobject /*thiz*/,
+    jstring jmodel_path,
+    jstring jmmproj_path,
+    jint n_ctx,
+    jint n_threads,
+    jboolean use_mmap,
+    jboolean kv_q8,
+    jint n_gpu_layers
+) {
+    std::call_once(g_llama_backend_once, []() { llama_backend_init(); });
+
+    std::lock_guard<std::mutex> lock(g_llm.mtx);
+    llm_free_locked();
+
+    const std::string model_path = jstr_to_std(env, jmodel_path);
+    const std::string mmproj_path = jstr_to_std(env, jmmproj_path);
+    if (model_path.empty()) return JNI_FALSE;
+
+    llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = n_gpu_layers;
+    mparams.load_mode = use_mmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
+
+    LOGI("Loading GGUF: %s (load_mode=%d, gpu_layers=%d)",
+         model_path.c_str(), static_cast<int>(mparams.load_mode), n_gpu_layers);
+
+    llama_model* model = llama_model_load_from_file(model_path.c_str(), mparams);
+    if (!model) {
+        LOGE("llama_model_load_from_file failed");
+        return JNI_FALSE;
+    }
+
+    llama_context_params cparams = llama_context_default_params();
+    const int safe_ctx = std::clamp<int>(n_ctx, 512, 16384);
+    cparams.n_ctx = static_cast<uint32_t>(safe_ctx);
+    cparams.n_batch = 512;
+    cparams.n_ubatch = 256;
+    cparams.n_threads = std::clamp<int>(n_threads, 1, 8);
+    cparams.n_threads_batch = cparams.n_threads;
+
+    if (kv_q8) {
+        // Quantized V-cache requires Flash Attention enabled in llama.cpp
+        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cparams.type_k = GGML_TYPE_Q8_0;
+        cparams.type_v = GGML_TYPE_Q8_0;
+    } else {
+        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+    }
+
+    llama_context* ctx = llama_init_from_model(model, cparams);
+    if (!ctx) {
+        LOGE("llama_init_from_model failed");
+        llama_model_free(model);
+        return JNI_FALSE;
+    }
+
+    mtmd_context* mctx = nullptr;
+    if (!mmproj_path.empty()) {
+        mtmd_context_params mp = mtmd_context_params_default();
+        mp.use_gpu = (n_gpu_layers > 0);
+        mp.n_threads = cparams.n_threads;
+        mp.print_timings = false;
+        mp.warmup = false;
+        mctx = mtmd_init_from_file(mmproj_path.c_str(), model, mp);
+        if (!mctx) {
+            LOGE("Warning: failed to load mmproj %s; continuing text-only", mmproj_path.c_str());
+        } else {
+            LOGI("Vision mmproj loaded successfully");
+        }
+    }
+
+    g_llm.model = model;
+    g_llm.ctx = ctx;
+    g_llm.vocab = llama_model_get_vocab(model);
+    g_llm.mtmd = mctx;
+    g_llm.n_ctx = safe_ctx;
+    g_llm.n_threads = cparams.n_threads;
+    g_llm.cached_tokens.clear();
+    return JNI_TRUE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_akhm_app_AkhmNative_nativeLlmUnload(JNIEnv* /*env*/, jobject /*thiz*/) {
+    // Signal active generation to exit first, then release under lock
+    g_llm.unload_requested.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(g_llm.mtx);
+    llm_free_locked();
+}
+
+JNIEXPORT void JNICALL
+Java_com_akhm_app_AkhmNative_nativeLlmStop(JNIEnv* /*env*/, jobject /*thiz*/, jlong gen_id) {
+    int64_t target = gen_id > 0 ? static_cast<int64_t>(gen_id)
+                                : g_llm.active_gen_id.load(std::memory_order_acquire);
+    int64_t prev = g_llm.cancelled_gen_id.load(std::memory_order_acquire);
+    while (target > prev &&
+           !g_llm.cancelled_gen_id.compare_exchange_weak(prev, target, std::memory_order_acq_rel)) {
+    }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_akhm_app_AkhmNative_nativeLlmHasVision(JNIEnv* /*env*/, jobject /*thiz*/) {
+    std::lock_guard<std::mutex> lock(g_llm.mtx);
+    return g_llm.mtmd != nullptr ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_akhm_app_AkhmNative_nativeLlmFormatChat(
+    JNIEnv* env, jobject /*thiz*/,
+    jobjectArray jroles,
+    jobjectArray jcontents,
+    jboolean add_assistant
+) {
+    std::lock_guard<std::mutex> lock(g_llm.mtx);
+    const jsize n = (jroles && jcontents) ? std::min(env->GetArrayLength(jroles), env->GetArrayLength(jcontents)) : 0;
+
+    std::vector<std::string> roles;
+    std::vector<std::string> contents;
+    roles.reserve(n);
+    contents.reserve(n);
+    for (jsize i = 0; i < n; ++i) {
+        auto r = static_cast<jstring>(env->GetObjectArrayElement(jroles, i));
+        auto c = static_cast<jstring>(env->GetObjectArrayElement(jcontents, i));
+        roles.push_back(jstr_to_std(env, r));
+        contents.push_back(jstr_to_std(env, c));
+        if (r) env->DeleteLocalRef(r);
+        if (c) env->DeleteLocalRef(c);
+    }
+
+    if (g_llm.model && n > 0) {
+        const char* tmpl = llama_model_chat_template(g_llm.model, nullptr);
+        if (tmpl && tmpl[0] != '\0') {
+            std::vector<llama_chat_message> msgs(n);
+            for (jsize i = 0; i < n; ++i) {
+                msgs[i].role = roles[i].c_str();
+                msgs[i].content = contents[i].c_str();
+            }
+            int32_t needed = llama_chat_apply_template(tmpl, msgs.data(), msgs.size(), add_assistant, nullptr, 0);
+            if (needed > 0) {
+                std::string formatted(static_cast<size_t>(needed) + 1, '\0');
+                int32_t written = llama_chat_apply_template(
+                    tmpl, msgs.data(), msgs.size(), add_assistant, formatted.data(), static_cast<int32_t>(formatted.size())
+                );
+                if (written > 0) {
+                    formatted.resize(static_cast<size_t>(written));
+                    return env->NewStringUTF(formatted.c_str());
+                }
+            }
+        }
+    }
+
+    std::string fb = fallback_chatml(roles, contents, add_assistant);
+    return env->NewStringUTF(fb.c_str());
+}
+
+JNIEXPORT jfloat JNICALL
+Java_com_akhm_app_AkhmNative_nativeLlmGenerate(
+    JNIEnv* env, jobject /*thiz*/,
+    jlong gen_id,
+    jstring jprompt,
+    jobjectArray jimage_paths,
+    jint max_tokens,
+    jfloat temp,
+    jfloat top_p,
+    jint top_k,
+    jfloat repeat_penalty,
+    jobject callback
+) {
+    if (!callback) return -1.0f;
+
+    std::lock_guard<std::mutex> lock(g_llm.mtx);
+    if (!g_llm.model || !g_llm.ctx || !g_llm.vocab) {
+        LOGE("nativeLlmGenerate called before model loaded");
+        return -1.0f;
+    }
+
+    g_llm.active_gen_id.store(static_cast<int64_t>(gen_id), std::memory_order_release);
+    if (is_stopped(gen_id)) return 0.0f;
+
+    jclass cb_cls = env->GetObjectClass(callback);
+    if (!cb_cls) return -1.0f;
+    jmethodID on_token = env->GetMethodID(cb_cls, "onTokenUtf8", "([B)V");
+    env->DeleteLocalRef(cb_cls);
+    if (!on_token) {
+        LOGE("Missing callback method onTokenUtf8([B)V");
+        return -1.0f;
+    }
+
+    const std::string prompt = jstr_to_std(env, jprompt);
+    std::vector<std::string> image_paths;
+    if (jimage_paths) {
+        jsize img_n = env->GetArrayLength(jimage_paths);
+        for (jsize i = 0; i < img_n; ++i) {
+            auto s = static_cast<jstring>(env->GetObjectArrayElement(jimage_paths, i));
+            std::string p = jstr_to_std(env, s);
+            if (s) env->DeleteLocalRef(s);
+            if (!p.empty()) image_paths.push_back(std::move(p));
+        }
+    }
+
+    llama_pos n_past = 0;
+    std::vector<llama_token> prompt_tokens;
+
+    // --- Vision multimodal prefill path via libmtmd ---
+    if (!image_paths.empty() && g_llm.mtmd) {
+        llama_memory_clear(llama_get_memory(g_llm.ctx), true);
+        g_llm.cached_tokens.clear();
+
+        std::vector<mtmd_bitmap*> bitmaps;
+        auto init_opt = mtmd_helper_init_opt_default();
+        for (const auto& img_path : image_paths) {
+            auto w = mtmd_helper_bitmap_init_from_file(g_llm.mtmd, img_path.c_str(), false, init_opt);
+            if (w.bitmap) bitmaps.push_back(w.bitmap);
+        }
+
+        if (!bitmaps.empty()) {
+            mtmd_input_text inp{};
+            inp.text = prompt.c_str();
+            inp.add_special = true;
+            inp.parse_special = true;
+
+            mtmd_input_chunks* chunks = mtmd_input_chunks_init();
+            int32_t tok_rc = mtmd_tokenize(g_llm.mtmd, chunks, &inp, bitmaps.data(), bitmaps.size());
+            int32_t eval_rc = -1;
+            if (tok_rc == 0) {
+                eval_rc = mtmd_helper_eval_chunks(g_llm.mtmd, g_llm.ctx, chunks, 0, 0, 256, true, &n_past);
+            }
+            mtmd_input_chunks_free(chunks);
+            for (auto* b : bitmaps) mtmd_bitmap_free(b);
+
+            if (tok_rc != 0 || eval_rc != 0) {
+                LOGE("Vision prefill failed (tok=%d, eval=%d)", tok_rc, eval_rc);
+                return -1.0f;
+            }
+        }
+    } else {
+        // --- Text-only prefill with KV cache prefix reuse ---
+        const int n_est = -llama_tokenize(g_llm.vocab, prompt.c_str(), static_cast<int32_t>(prompt.size()), nullptr, 0, true, true);
+        if (n_est <= 0) return -1.0f;
+
+        prompt_tokens.resize(static_cast<size_t>(n_est));
+        const int n_tok = llama_tokenize(g_llm.vocab, prompt.c_str(), static_cast<int32_t>(prompt.size()),
+                                         prompt_tokens.data(), static_cast<int32_t>(prompt_tokens.size()), true, true);
+        if (n_tok <= 0) return -1.0f;
+        prompt_tokens.resize(static_cast<size_t>(n_tok));
+
+        const int max_prompt = std::max(128, g_llm.n_ctx - 128);
+        if (static_cast<int>(prompt_tokens.size()) > max_prompt) {
+            // Preserve leading BOS/system prefix (first 64 tokens) and keep newest tail
+            const size_t keep_head = std::min<size_t>(64, prompt_tokens.size() / 4);
+            const size_t keep_tail = static_cast<size_t>(max_prompt) - keep_head;
+            std::vector<llama_token> trimmed;
+            trimmed.reserve(static_cast<size_t>(max_prompt));
+            trimmed.insert(trimmed.end(), prompt_tokens.begin(), prompt_tokens.begin() + keep_head);
+            trimmed.insert(trimmed.end(), prompt_tokens.end() - keep_tail, prompt_tokens.end());
+            prompt_tokens.swap(trimmed);
+        }
+
+        // Compute longest common prefix with KV cache
+        size_t common = 0;
+        const size_t lim = std::min(g_llm.cached_tokens.size(), prompt_tokens.size());
+        while (common < lim && g_llm.cached_tokens[common] == prompt_tokens[common]) {
+            ++common;
+        }
+        // Always re-evaluate at least the final token to ensure fresh logits
+        if (common == prompt_tokens.size() && common > 0) {
+            --common;
+        }
+
+        llama_memory_t mem = llama_get_memory(g_llm.ctx);
+        if (common == 0) {
+            llama_memory_clear(mem, true);
+        } else {
+            llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(common), -1);
+        }
+
+        const int n_batch = 256;
+        for (size_t i = common; i < prompt_tokens.size(); i += n_batch) {
+            if (is_stopped(gen_id)) return 0.0f;
+            const int chunk = static_cast<int>(std::min<size_t>(n_batch, prompt_tokens.size() - i));
+            llama_batch batch = llama_batch_get_one(prompt_tokens.data() + i, chunk);
+            if (llama_decode(g_llm.ctx, batch) != 0) {
+                LOGE("llama_decode prefill failed at offset %zu", i);
+                g_llm.cached_tokens.clear();
+                return -1.0f;
+            }
+        }
+        g_llm.cached_tokens = prompt_tokens;
+        n_past = static_cast<llama_pos>(prompt_tokens.size());
+    }
+
+    // --- Sampler chain (penalties -> top_k -> top_p -> temp -> dist/greedy) ---
+    llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
+    llama_sampler* smpl = llama_sampler_chain_init(sparams);
+
+    if (repeat_penalty > 1.0f) {
+        llama_sampler_chain_add(
+            smpl,
+            llama_sampler_init_penalties(
+                llama_vocab_n_tokens(g_llm.vocab),
+                64,
+                repeat_penalty,
+                0.0f,
+                0.0f
+            )
+        );
+        // Feed recent prompt tokens into penalty window
+        const size_t start = prompt_tokens.size() > 64 ? prompt_tokens.size() - 64 : 0;
+        for (size_t i = start; i < prompt_tokens.size(); ++i) {
+            llama_sampler_accept(smpl, prompt_tokens[i]);
+        }
+    }
+    if (top_k > 0) {
+        llama_sampler_chain_add(smpl, llama_sampler_init_top_k(top_k));
+    }
+    if (top_p > 0.0f && top_p < 1.0f) {
+        llama_sampler_chain_add(smpl, llama_sampler_init_top_p(top_p, 1));
+    }
+    if (temp > 0.0f) {
+        llama_sampler_chain_add(smpl, llama_sampler_init_temp(temp));
+        llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+    } else {
+        llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
+    }
+
+    std::vector<char> piece_buf(256);
+    int generated = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    const int limit = std::clamp<int>(max_tokens, 1, std::max(1, g_llm.n_ctx - static_cast<int>(n_past) - 4));
+
+    for (int step = 0; step < limit; ++step) {
+        if (is_stopped(gen_id)) break;
+
+        llama_token tok = llama_sampler_sample(smpl, g_llm.ctx, -1);
+        if (llama_vocab_is_eog(g_llm.vocab, tok)) break;
+
+        int32_t n_bytes = llama_token_to_piece(g_llm.vocab, tok, piece_buf.data(), static_cast<int32_t>(piece_buf.size()), 0, false);
+        if (n_bytes < 0) {
+            piece_buf.resize(static_cast<size_t>(-n_bytes) + 1);
+            n_bytes = llama_token_to_piece(g_llm.vocab, tok, piece_buf.data(), static_cast<int32_t>(piece_buf.size()), 0, false);
+        }
+
+        if (n_bytes > 0) {
+            jbyteArray arr = env->NewByteArray(n_bytes);
+            if (arr) {
+                env->SetByteArrayRegion(arr, 0, n_bytes, reinterpret_cast<const jbyte*>(piece_buf.data()));
+                env->CallVoidMethod(callback, on_token, arr);
+                env->DeleteLocalRef(arr);
+                if (env->ExceptionCheck()) {
+                    env->ExceptionClear();
+                    break;
+                }
+            }
+        }
+
+        llama_batch next_batch = llama_batch_get_one(&tok, 1);
+        if (llama_decode(g_llm.ctx, next_batch) != 0) {
+            LOGE("llama_decode step failed at step %d", step);
+            break;
+        }
+        g_llm.cached_tokens.push_back(tok);
+        ++generated;
+    }
+
+    llama_sampler_free(smpl);
+
+    if (g_llm.unload_requested.load(std::memory_order_acquire)) {
+        llm_free_locked();
+    }
+
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return (generated > 0 && secs > 0.001) ? static_cast<jfloat>(generated / secs) : 0.0f;
+}
+
+} // extern "C"
+
+#endif // AKHM_BUILD_LLM
+
+// ============================================================================
+// PART 2: STABLE DIFFUSION ENGINE (compiled into libakhm_sd.so)
+// ============================================================================
+#ifdef AKHM_BUILD_SD
+
+#include "stable-diffusion.h"
+
+namespace {
+
+struct SdState {
+    std::mutex mtx;
+    sd_ctx_t* ctx = nullptr;
+    std::string loaded_model;
+};
+
+SdState g_sd;
+
+struct SdProgressBridge {
+    JNIEnv* env;
+    jobject callback;
+    jmethodID on_progress;
+};
+
+void sd_progress_trampoline(const sd_generation_progress_t* p, void* userdata) {
+    if (!p || !userdata) return;
+    auto* b = static_cast<SdProgressBridge*>(userdata);
+    if (!b->env || !b->callback || !b->on_progress) return;
+    int step = static_cast<int>(p->completed);
+    int total = static_cast<int>(p->total);
+    b->env->CallVoidMethod(b->callback, b->on_progress, step, total);
+    if (b->env->ExceptionCheck()) {
+        b->env->ExceptionClear();
+    }
+}
+
+void sd_free_locked() {
+    if (g_sd.ctx) {
+        sd_ctx_free(g_sd.ctx);
+        g_sd.ctx = nullptr;
+    }
+    g_sd.loaded_model.clear();
+}
+
+} // namespace
+
+extern "C" {
+
+JNIEXPORT jboolean JNICALL
+Java_com_akhm_app_AkhmNative_nativeSdLoad(
+    JNIEnv* env, jobject /*thiz*/,
+    jstring jmodel_path,
+    jstring jvae_path,
+    jstring jtaesd_path,
+    jint n_threads,
+    jboolean run_once
+) {
+    std::lock_guard<std::mutex> lock(g_sd.mtx);
+    sd_free_locked();
+
+    const std::string model_path = jstr_to_std(env, jmodel_path);
+    const std::string vae_path = jstr_to_std(env, jvae_path);
+    const std::string taesd_path = jstr_to_std(env, jtaesd_path);
+    if (model_path.empty()) return JNI_FALSE;
+
+    sd_ctx_opt_t* opt = sd_ctx_opt_create();
+    if (!opt) return JNI_FALSE;
+
+    sd_status_t st = sd_opt_set_string(opt, "model_path", model_path.c_str());
+    if (st == SD_STATUS_OK) st = sd_opt_set_int(opt, "n_threads", std::clamp<int>(n_threads, 1, 8));
+    if (st == SD_STATUS_OK) st = sd_opt_set_bool(opt, "run_once", run_once == JNI_TRUE);
+    if (st == SD_STATUS_OK && !vae_path.empty()) st = sd_opt_set_string(opt, "vae_path", vae_path.c_str());
+    if (st == SD_STATUS_OK && !taesd_path.empty()) st = sd_opt_set_string(opt, "taesd_path", taesd_path.c_str());
+
+    sd_ctx_t* ctx = nullptr;
+    if (st == SD_STATUS_OK) {
+        st = sd_ctx_create(opt, &ctx);
+    }
+    sd_opt_free(opt);
+
+    if (st != SD_STATUS_OK || !ctx) {
+        LOGE("sd_ctx_create failed: %s", sd_get_last_error() ? sd_get_last_error() : "unknown");
+        return JNI_FALSE;
+    }
+
+    g_sd.ctx = ctx;
+    g_sd.loaded_model = model_path;
+    LOGI("Stable Diffusion context ready: %s", model_path.c_str());
+    return JNI_TRUE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_akhm_app_AkhmNative_nativeSdUnload(JNIEnv* /*env*/, jobject /*thiz*/) {
+    std::lock_guard<std::mutex> lock(g_sd.mtx);
+    sd_free_locked();
+}
+
+JNIEXPORT void JNICALL
+Java_com_akhm_app_AkhmNative_nativeSdCancel(JNIEnv* /*env*/, jobject /*thiz*/) {
+    if (g_sd.ctx) {
+        sd_cancel_generation(g_sd.ctx, SD_CANCEL_ALL);
+    }
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_akhm_app_AkhmNative_nativeSdGenerate(
+    JNIEnv* env, jobject /*thiz*/,
+    jstring jprompt,
+    jstring jnegative_prompt,
+    jint width,
+    jint height,
+    jint steps,
+    jfloat cfg_scale,
+    jlong seed,
+    jstring jsampler_method,
+    jstring jlora_path,
+    jfloat lora_strength,
+    jboolean vae_tiling,
+    jobject callback
+) {
+    std::lock_guard<std::mutex> lock(g_sd.mtx);
+    if (!g_sd.ctx) {
+        LOGE("nativeSdGenerate called before SD context loaded");
+        return nullptr;
+    }
+
+    sd_cancel_generation(g_sd.ctx, SD_CANCEL_RESET);
+
+    SdProgressBridge bridge{env, callback, nullptr};
+    if (callback) {
+        jclass cls = env->GetObjectClass(callback);
+        if (cls) {
+            bridge.on_progress = env->GetMethodID(cls, "onProgress", "(II)V");
+            env->DeleteLocalRef(cls);
+        }
+        sd_progress_options_t popts{};
+        popts.console_progress = false;
+        sd_ctx_set_progress_callback(g_sd.ctx, sd_progress_trampoline, &bridge, &popts);
+    }
+
+    const std::string prompt = jstr_to_std(env, jprompt);
+    const std::string neg = jstr_to_std(env, jnegative_prompt);
+    const std::string sampler = jstr_to_std(env, jsampler_method);
+    const std::string lora_path = jstr_to_std(env, jlora_path);
+
+    sd_img_gen_opt_t* opt = sd_img_gen_opt_create();
+    if (!opt) return nullptr;
+
+    sd_status_t st = sd_opt_set_string(opt, "prompt", prompt.c_str());
+    if (st == SD_STATUS_OK && !neg.empty()) st = sd_opt_set_string(opt, "negative_prompt", neg.c_str());
+    if (st == SD_STATUS_OK) st = sd_opt_set_int(opt, "width", std::clamp<int>(width, 256, 768));
+    if (st == SD_STATUS_OK) st = sd_opt_set_int(opt, "height", std::clamp<int>(height, 256, 768));
+    if (st == SD_STATUS_OK) st = sd_opt_set_int(opt, "sample.steps", std::clamp<int>(steps, 1, 50));
+    if (st == SD_STATUS_OK) st = sd_opt_set_float(opt, "sample.guidance.txt_cfg", cfg_scale);
+    if (st == SD_STATUS_OK) st = sd_opt_set_int(opt, "seed", static_cast<int64_t>(seed));
+    if (st == SD_STATUS_OK && !sampler.empty()) st = sd_opt_set_string(opt, "sample.method", sampler.c_str());
+    if (st == SD_STATUS_OK) st = sd_opt_set_bool(opt, "vae_tiling.enabled", vae_tiling == JNI_TRUE);
+    if (st == SD_STATUS_OK && !lora_path.empty()) {
+        sd_lora_t lora{};
+        lora.is_high_noise = false;
+        lora.multiplier = lora_strength;
+        lora.path = lora_path.c_str();
+        st = sd_opt_set_loras(opt, "loras", &lora, 1);
+    }
+
+    sd_result_t* res = nullptr;
+    if (st == SD_STATUS_OK) {
+        st = sd_generate_image(g_sd.ctx, opt, &res);
+    }
+    sd_opt_free(opt);
+
+    jbyteArray out_rgb = nullptr;
+    if (st == SD_STATUS_OK && res && sd_result_get_image_count(res) > 0) {
+        const sd_tensor_t* img = sd_result_get_image(res, 0);
+        if (img && sd_tensor_data(img) && sd_tensor_byte_size(img) > 0) {
+            const size_t bytes = sd_tensor_byte_size(img);
+            out_rgb = env->NewByteArray(static_cast<jsize>(bytes));
+            if (out_rgb) {
+                env->SetByteArrayRegion(out_rgb, 0, static_cast<jsize>(bytes),
+                                        reinterpret_cast<const jbyte*>(sd_tensor_data(img)));
+            }
+        }
+    } else {
+        LOGE("sd_generate_image failed (status=%d): %s",
+             static_cast<int>(st), sd_get_last_error() ? sd_get_last_error() : "none");
+    }
+
+    if (res) sd_result_free(res);
+    return out_rgb;
+}
+
+} // extern "C"
+
+#endif // AKHM_BUILD_SD
