@@ -16,8 +16,10 @@ import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.withContext
-import org.xmlpull.v1.XmlPullParser
-import org.xmlpull.v1.XmlPullParserFactory
+import org.xml.sax.Attributes
+import org.xml.sax.InputSource
+import org.xml.sax.helpers.DefaultHandler
+import javax.xml.parsers.SAXParserFactory
 import java.io.BufferedReader
 import java.io.File
 import java.io.FileOutputStream
@@ -267,24 +269,27 @@ object AkhmValidators {
 
     fun extractDocxXmlText(xmlContent: String, maxChars: Int = 24_000): String {
         val sb = StringBuilder()
-        val factory = XmlPullParserFactory.newInstance()
-        val parser = factory.newPullParser()
-        parser.setInput(StringReader(xmlContent))
-        var event = parser.eventType
-        while (event != XmlPullParser.END_DOCUMENT && sb.length < maxChars) {
-            when (event) {
-                XmlPullParser.START_TAG -> {
-                    if (parser.name == "p" && sb.isNotEmpty() && sb.last() != '\n') {
-                        sb.append('\n')
-                    }
-                }
-                XmlPullParser.TEXT -> {
-                    val t = parser.text
-                    if (!t.isNullOrEmpty()) sb.append(t)
+        val factory = SAXParserFactory.newInstance().apply {
+            isNamespaceAware = true
+            runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
+            runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
+        }
+        val handler = object : DefaultHandler() {
+            override fun startElement(uri: String?, localName: String?, qName: String?, attributes: Attributes?) {
+                val tag = if (!localName.isNullOrEmpty()) localName else qName?.substringAfter(':') ?: ""
+                if (tag == "p" && sb.isNotEmpty() && sb.last() != '\n') {
+                    sb.append('\n')
                 }
             }
-            event = parser.next()
+
+            override fun characters(ch: CharArray, start: Int, length: Int) {
+                if (sb.length < maxChars) {
+                    val remaining = maxChars - sb.length
+                    sb.append(ch, start, length.coerceAtMost(remaining))
+                }
+            }
         }
+        factory.newSAXParser().parse(InputSource(StringReader(xmlContent)), handler)
         return sb.toString().trim().take(maxChars)
     }
 
