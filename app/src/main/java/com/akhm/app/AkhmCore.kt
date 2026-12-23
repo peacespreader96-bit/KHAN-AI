@@ -3,6 +3,7 @@ package com.akhm.app
 import android.app.ActivityManager
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
@@ -11,6 +12,7 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.pdmodel.PDDocument
@@ -20,16 +22,21 @@ import kotlinx.coroutines.withContext
 import org.xml.sax.Attributes
 import org.xml.sax.InputSource
 import org.xml.sax.helpers.DefaultHandler
-import javax.xml.parsers.SAXParserFactory
 import java.io.BufferedReader
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.InputStreamReader
+import java.io.PrintWriter
 import java.io.StringReader
+import java.io.StringWriter
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.ZipInputStream
+import javax.xml.parsers.SAXParserFactory
 
 fun interface TokenCallback {
     fun onTokenUtf8(bytes: ByteArray)
@@ -59,6 +66,7 @@ object AkhmNative {
         mmprojPath: String,
         nCtx: Int,
         nThreads: Int,
+        nThreadsBatch: Int,
         useMmap: Boolean,
         kvQ8: Boolean,
         nGpuLayers: Int
@@ -95,6 +103,7 @@ object AkhmNative {
     ): Boolean
 
     external fun nativeSdUnload()
+    external fun nativeSdLastError(): String
     external fun nativeSdCancel()
     external fun nativeSdGenerate(
         prompt: String,
@@ -110,6 +119,170 @@ object AkhmNative {
         vaeTiling: Boolean,
         callback: SdProgressCallback
     ): ByteArray?
+}
+
+// --- Global Persistent Error & Crash Logger (SAF User Directory + Local Fallback) ---
+
+object AkhmLogger {
+    private const val PREF_LOG_TREE_URI = "log_tree_uri"
+    private const val PREF_LOG_FILE_URI = "log_file_uri"
+    private const val LOG_FILE_NAME = "akhm_debug_log.txt"
+
+    @Volatile private var appContext: Context? = null
+    private val lock = Any()
+    private val timeFmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
+
+    fun init(context: Context) {
+        val ctx = context.applicationContext
+        appContext = ctx
+        val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            logError("CRASH", "Uncaught exception on thread '${thread.name}'", throwable)
+            prevHandler?.uncaughtException(thread, throwable)
+        }
+        logInfo("INIT", "AKHM Logger initialized (Android ${Build.VERSION.RELEASE}, SDK ${Build.VERSION.SDK_INT}, ${Build.MODEL})")
+    }
+
+    fun setLogDirectory(context: Context, treeUri: Uri): Boolean {
+        val ctx = context.applicationContext
+        appContext = ctx
+        return runCatching {
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            runCatching { ctx.contentResolver.takePersistableUriPermission(treeUri, flags) }
+
+            val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(
+                treeUri,
+                DocumentsContract.getTreeDocumentId(treeUri)
+            )
+            // Reuse existing akhm_debug_log.txt if present, otherwise create it
+            val existingUri = findExistingLogUri(ctx, treeUri)
+            val fileUri = existingUri ?: DocumentsContract.createDocument(
+                ctx.contentResolver,
+                parentDocUri,
+                "text/plain",
+                LOG_FILE_NAME
+            ) ?: error("DocumentsContract.createDocument returned null")
+
+            ctx.getSharedPreferences("akhm_prefs_v2", Context.MODE_PRIVATE).edit()
+                .putString(PREF_LOG_TREE_URI, treeUri.toString())
+                .putString(PREF_LOG_FILE_URI, fileUri.toString())
+                .apply()
+
+            logInfo("LOGGER", "User selected external log directory: $treeUri")
+            true
+        }.getOrElse { e ->
+            logError("LOGGER", "Failed to bind user log directory", e)
+            false
+        }
+    }
+
+    private fun findExistingLogUri(ctx: Context, treeUri: Uri): Uri? {
+        return runCatching {
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
+                treeUri,
+                DocumentsContract.getTreeDocumentId(treeUri)
+            )
+            ctx.contentResolver.query(
+                childrenUri,
+                arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { c ->
+                while (c.moveToNext()) {
+                    val docId = c.getString(0)
+                    val name = c.getString(1)
+                    if (name == LOG_FILE_NAME) {
+                        return@runCatching DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                    }
+                }
+            }
+            null
+        }.getOrNull()
+    }
+
+    fun getLogFolderLabel(context: Context): String {
+        val uriStr = context.getSharedPreferences("akhm_prefs_v2", Context.MODE_PRIVATE)
+            .getString(PREF_LOG_TREE_URI, null)
+        return if (!uriStr.isNullOrBlank()) {
+            Uri.decode(uriStr).substringAfterLast("tree/").ifBlank { uriStr }
+        } else {
+            "App Private Storage (Tap to choose folder)"
+        }
+    }
+
+    fun logInfo(tag: String, message: String) {
+        writeLine("INFO", tag, message, null)
+    }
+
+    fun logError(tag: String, message: String, throwable: Throwable? = null) {
+        writeLine("ERROR", tag, message, throwable)
+    }
+
+    private fun writeLine(level: String, tag: String, message: String, throwable: Throwable?) {
+        val ctx = appContext ?: return
+        val ts = synchronized(lock) { timeFmt.format(Date()) }
+        val entry = buildString {
+            append("[$ts] [$level] [$tag] $message\n")
+            if (throwable != null) {
+                val sw = StringWriter()
+                throwable.printStackTrace(PrintWriter(sw))
+                append(sw.toString())
+                if (!endsWith("\n")) append("\n")
+            }
+        }
+        synchronized(lock) {
+            // 1. Always write to private fallback log
+            runCatching {
+                val logDir = File(ctx.filesDir, "logs").apply { mkdirs() }
+                val localFile = File(logDir, LOG_FILE_NAME)
+                if (localFile.exists() && localFile.length() > 2L * 1024 * 1024) {
+                    localFile.writeText("--- Log rotated at $ts ---\n")
+                }
+                localFile.appendText(entry)
+            }
+            // 2. Also append to user-selected SAF directory if configured
+            val prefs = ctx.getSharedPreferences("akhm_prefs_v2", Context.MODE_PRIVATE)
+            val fileUriStr = prefs.getString(PREF_LOG_FILE_URI, null)
+            if (!fileUriStr.isNullOrBlank()) {
+                runCatching {
+                    val uri = Uri.parse(fileUriStr)
+                    ctx.contentResolver.openOutputStream(uri, "wa")?.use { out ->
+                        out.write(entry.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    }
+                }
+            }
+        }
+    }
+
+    fun readRecentLogs(context: Context, maxChars: Int = 12_000): String {
+        return runCatching {
+            val localFile = File(File(context.filesDir, "logs"), LOG_FILE_NAME)
+            if (!localFile.exists()) return "No logs recorded yet."
+            val text = localFile.readText()
+            if (text.length <= maxChars) text else "...\n" + text.takeLast(maxChars)
+        }.getOrDefault("Unable to read log file.")
+    }
+
+    fun clearLogs(context: Context) {
+        synchronized(lock) {
+            runCatching {
+                val localFile = File(File(context.filesDir, "logs"), LOG_FILE_NAME)
+                if (localFile.exists()) localFile.writeText("")
+            }
+            val fileUriStr = context.getSharedPreferences("akhm_prefs_v2", Context.MODE_PRIVATE)
+                .getString(PREF_LOG_FILE_URI, null)
+            if (!fileUriStr.isNullOrBlank()) {
+                runCatching {
+                    context.contentResolver.openOutputStream(Uri.parse(fileUriStr), "wt")?.use { out ->
+                        out.write(ByteArray(0))
+                        out.flush()
+                    }
+                }
+            }
+        }
+    }
 }
 
 // --- Domain Data Models ---
@@ -152,13 +325,10 @@ data class ChatMessage(
     val thinking: String = "",
     val tps: Float = 0f,
     val attachmentsSummary: String = "",
-    val promptContext: String = "",
-    val imagePaths: String = "",
+    val llmPrompt: String = "",
+    val imagePaths: List<String> = emptyList(),
     val timestamp: Long = System.currentTimeMillis()
-) {
-    fun imagePathList(): List<String> =
-        imagePaths.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
-}
+)
 
 data class Conversation(
     val id: Long,
@@ -204,7 +374,7 @@ data class SdZipAudit(
 
 object AkhmValidators {
     private val GGUF_MAGIC = byteArrayOf('G'.code.toByte(), 'G'.code.toByte(), 'U'.code.toByte(), 'F'.code.toByte())
-    private val STRAY_THINK_TAGS = Regex("</?(?:think|no_think)>", RegexOption.IGNORE_CASE)
+    private const val MEDIA_MARKER = "<__media__>"
 
     fun validateGgufMagic(header: ByteArray): Boolean {
         if (header.size < 4) return false
@@ -252,73 +422,59 @@ object AkhmValidators {
         }
     }
 
-    /**
-     * Extracts reasoning vs. final answer cleanly for both:
-     * 1) Explicit `<think>...</think>` blocks emitted by the model.
-     * 2) Template-opened `...</think>` blocks where the GGUF chat template already appended `<think>` in the prompt.
-     * 3) Streaming inside an unclosed thinking block (`assumeOpenThink = true`).
-     * Strips stray `<think>`, `</think>`, `<no_think>`, `</no_think>` tags from displayed text.
-     */
-    fun splitThinkingBlocks(raw: String, assumeOpenThink: Boolean = false): ThinkSplit {
-        val cleaned = raw
-            .replace("<no_think>", "", ignoreCase = true)
-            .replace("</no_think>", "", ignoreCase = true)
+    fun sanitizeMediaMarkers(text: String): String {
+        return text.replace(MEDIA_MARKER, "").trim()
+    }
 
-        val openIdx = cleaned.indexOf("<think>", ignoreCase = true)
-        val closeIdx = cleaned.indexOf("</think>", ignoreCase = true)
+    fun computeInSampleSize(srcWidth: Int, srcHeight: Int, reqMaxEdge: Int): Int {
+        var inSampleSize = 1
+        val maxDim = maxOf(srcWidth, srcHeight)
+        if (maxDim > reqMaxEdge && reqMaxEdge > 0) {
+            while ((maxDim / (inSampleSize * 2)) >= reqMaxEdge) {
+                inSampleSize *= 2
+            }
+        }
+        return inSampleSize.coerceAtLeast(1)
+    }
 
-        if (openIdx != -1) {
-            val endAfterOpen = cleaned.indexOf("</think>", openIdx + 7, ignoreCase = true)
-            return if (endAfterOpen != -1) {
-                val thought = cleaned.substring(openIdx + 7, endAfterOpen).replace(STRAY_THINK_TAGS, "").trim()
-                val answer = (cleaned.substring(0, openIdx) + cleaned.substring(endAfterOpen + 8))
-                    .replace(STRAY_THINK_TAGS, "").trim()
+    private fun stripStrayThinkTags(s: String): String {
+        return s
+            .replace("<no_think>", "")
+            .replace("</no_think>", "")
+            .replace("/no_think", "")
+            .replace("<think>", "")
+            .replace("</think>", "")
+            .trim()
+    }
+
+    fun splitThinkingBlocks(raw: String, expectOpenThink: Boolean = false): ThinkSplit {
+        val cleaned = raw.replace("<no_think>", "").replace("</no_think>", "")
+        val start = cleaned.indexOf("<think>")
+        if (start != -1) {
+            val end = cleaned.indexOf("</think>", start + 7)
+            return if (end != -1) {
+                val thought = stripStrayThinkTags(cleaned.substring(start + 7, end))
+                val answer = stripStrayThinkTags(cleaned.substring(0, start) + cleaned.substring(end + 8))
                 ThinkSplit(thought, answer)
             } else {
-                val thought = cleaned.substring(openIdx + 7).replace(STRAY_THINK_TAGS, "").trim()
-                val answer = cleaned.substring(0, openIdx).replace(STRAY_THINK_TAGS, "").trim()
+                val thought = stripStrayThinkTags(cleaned.substring(start + 7))
+                val answer = stripStrayThinkTags(cleaned.substring(0, start))
                 ThinkSplit(thought, answer)
             }
         }
 
-        if (closeIdx != -1) {
-            val thought = cleaned.substring(0, closeIdx).replace(STRAY_THINK_TAGS, "").trim()
-            val answer = cleaned.substring(closeIdx + 8).replace(STRAY_THINK_TAGS, "").trim()
+        val closeOnly = cleaned.indexOf("</think>")
+        if (closeOnly != -1) {
+            val thought = stripStrayThinkTags(cleaned.substring(0, closeOnly))
+            val answer = stripStrayThinkTags(cleaned.substring(closeOnly + 8))
             return ThinkSplit(thought, answer)
         }
 
-        if (assumeOpenThink) {
-            return ThinkSplit(cleaned.replace(STRAY_THINK_TAGS, "").trim(), "")
+        if (expectOpenThink && cleaned.isNotBlank()) {
+            return ThinkSplit(stripStrayThinkTags(cleaned), "")
         }
 
-        return ThinkSplit("", cleaned.replace(STRAY_THINK_TAGS, "").trim())
-    }
-
-    /**
-     * Resolves the best Vision `mmproj` path for a GGUF model:
-     * 1) Explicitly paired `gguf.mmprojPath` if set.
-     * 2) Auto-pair if there is exactly 1 imported MMPROJ model.
-     * 3) Auto-pair by filename token overlap (e.g. "lfm3", "vl", "qwen2") if multiple MMPROJ models exist.
-     */
-    fun resolveMmprojForModel(gguf: LocalModel, allModels: List<LocalModel>): String {
-        if (gguf.mmprojPath.isNotBlank()) return gguf.mmprojPath
-        val mmprojs = allModels.filter { it.type == "MMPROJ" }
-        if (mmprojs.isEmpty()) return ""
-        if (mmprojs.size == 1) return mmprojs.first().path
-
-        val ggufTokens = gguf.name.lowercase()
-            .split(Regex("[^a-z0-9]+"))
-            .filter { it.length >= 2 && it !in setOf("gguf", "q4", "q5", "q6", "q8", "f16", "bf16", "km", "ks", "model") }
-            .toSet()
-
-        val best = mmprojs.maxByOrNull { mp ->
-            val mpTokens = mp.name.lowercase().split(Regex("[^a-z0-9]+")).toSet()
-            ggufTokens.intersect(mpTokens).size
-        }
-        val bestScore = best?.let { mp ->
-            ggufTokens.intersect(mp.name.lowercase().split(Regex("[^a-z0-9]+")).toSet()).size
-        } ?: 0
-        return if (best != null && bestScore > 0) best.path else ""
+        return ThinkSplit("", stripStrayThinkTags(cleaned))
     }
 
     fun selectBigCoreCount(cpuMaxFreqsKhz: List<Long>): Int {
@@ -361,7 +517,7 @@ object AkhmValidators {
     }
 }
 
-// --- SQLite Offline Store (zero Room/KSP build bloat) ---
+// --- SQLite Offline Store ---
 
 class AkhmDb(context: Context) : SQLiteOpenHelper(context, "akhm_v2.db", null, 2) {
     override fun onCreate(db: SQLiteDatabase) {
@@ -381,7 +537,7 @@ class AkhmDb(context: Context) : SQLiteOpenHelper(context, "akhm_v2.db", null, 2
                 thinking TEXT NOT NULL DEFAULT '',
                 tps REAL NOT NULL DEFAULT 0,
                 attachments_summary TEXT NOT NULL DEFAULT '',
-                prompt_context TEXT NOT NULL DEFAULT '',
+                llm_prompt TEXT NOT NULL DEFAULT '',
                 image_paths TEXT NOT NULL DEFAULT '',
                 timestamp INTEGER NOT NULL
             )
@@ -412,8 +568,16 @@ class AkhmDb(context: Context) : SQLiteOpenHelper(context, "akhm_v2.db", null, 2
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
-            runCatching { db.execSQL("ALTER TABLE messages ADD COLUMN prompt_context TEXT NOT NULL DEFAULT ''") }
-            runCatching { db.execSQL("ALTER TABLE messages ADD COLUMN image_paths TEXT NOT NULL DEFAULT ''") }
+            val cols = mutableSetOf<String>()
+            db.rawQuery("PRAGMA table_info(messages)", null).use { c ->
+                while (c.moveToNext()) cols.add(c.getString(1))
+            }
+            if ("llm_prompt" !in cols) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN llm_prompt TEXT NOT NULL DEFAULT ''")
+            }
+            if ("image_paths" !in cols) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN image_paths TEXT NOT NULL DEFAULT ''")
+            }
         }
     }
 
@@ -435,35 +599,17 @@ class AkhmDb(context: Context) : SQLiteOpenHelper(context, "akhm_v2.db", null, 2
         return out
     }
 
-    fun deleteConversation(id: Long) {
-        writableDatabase.delete("messages", "conversation_id=?", arrayOf(id.toString()))
-        writableDatabase.delete("conversations", "id=?", arrayOf(id.toString()))
+    fun updateConversationTitle(id: Long, title: String) {
+        val cv = ContentValues().apply {
+            put("title", title.take(60))
+            put("updated_at", System.currentTimeMillis())
+        }
+        writableDatabase.update("conversations", cv, "id = ?", arrayOf(id.toString()))
     }
 
-    fun listMessages(conversationId: Long): List<ChatMessage> {
-        val out = mutableListOf<ChatMessage>()
-        readableDatabase.rawQuery(
-            "SELECT id, conversation_id, role, content, thinking, tps, attachments_summary, prompt_context, image_paths, timestamp FROM messages WHERE conversation_id=? ORDER BY id ASC",
-            arrayOf(conversationId.toString())
-        ).use { c ->
-            while (c.moveToNext()) {
-                out.add(
-                    ChatMessage(
-                        id = c.getLong(0),
-                        conversationId = c.getLong(1),
-                        role = c.getString(2),
-                        content = c.getString(3),
-                        thinking = c.getString(4),
-                        tps = c.getFloat(5),
-                        attachmentsSummary = c.getString(6),
-                        promptContext = c.getString(7),
-                        imagePaths = c.getString(8),
-                        timestamp = c.getLong(9)
-                    )
-                )
-            }
-        }
-        return out
+    fun deleteConversation(id: Long) {
+        writableDatabase.delete("messages", "conversation_id = ?", arrayOf(id.toString()))
+        writableDatabase.delete("conversations", "id = ?", arrayOf(id.toString()))
     }
 
     fun insertMessage(msg: ChatMessage): Long {
@@ -474,28 +620,53 @@ class AkhmDb(context: Context) : SQLiteOpenHelper(context, "akhm_v2.db", null, 2
             put("thinking", msg.thinking)
             put("tps", msg.tps)
             put("attachments_summary", msg.attachmentsSummary)
-            put("prompt_context", msg.promptContext)
-            put("image_paths", msg.imagePaths)
+            put("llm_prompt", msg.llmPrompt)
+            put("image_paths", msg.imagePaths.joinToString("\n"))
             put("timestamp", msg.timestamp)
         }
         val id = writableDatabase.insert("messages", null, cv)
         val upd = ContentValues().apply { put("updated_at", System.currentTimeMillis()) }
-        if (msg.role == "user") {
-            upd.put("title", msg.content.take(42).ifBlank { "Attachment Chat" })
-        }
-        writableDatabase.update("conversations", upd, "id=?", arrayOf(msg.conversationId.toString()))
+        writableDatabase.update("conversations", upd, "id = ?", arrayOf(msg.conversationId.toString()))
         return id
     }
 
-    fun deleteMessagesFrom(conversationId: Long, fromIdInclusive: Long) {
+    fun listMessages(conversationId: Long): List<ChatMessage> {
+        val out = mutableListOf<ChatMessage>()
+        readableDatabase.rawQuery(
+            "SELECT id, conversation_id, role, content, thinking, tps, attachments_summary, llm_prompt, image_paths, timestamp FROM messages WHERE conversation_id = ? ORDER BY id ASC",
+            arrayOf(conversationId.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                val rawImgs = c.getString(8) ?: ""
+                val imgs = rawImgs.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+                out.add(
+                    ChatMessage(
+                        id = c.getLong(0),
+                        conversationId = c.getLong(1),
+                        role = c.getString(2),
+                        content = c.getString(3),
+                        thinking = c.getString(4),
+                        tps = c.getFloat(5),
+                        attachmentsSummary = c.getString(6),
+                        llmPrompt = c.getString(7),
+                        imagePaths = imgs,
+                        timestamp = c.getLong(9)
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    fun deleteMessagesFrom(conversationId: Long, fromMessageId: Long) {
         writableDatabase.delete(
             "messages",
-            "conversation_id=? AND id>=?",
-            arrayOf(conversationId.toString(), fromIdInclusive.toString())
+            "conversation_id = ? AND id >= ?",
+            arrayOf(conversationId.toString(), fromMessageId.toString())
         )
     }
 
-    fun upsertModel(model: LocalModel) {
+    fun upsertModel(model: LocalModel): Long {
         val cv = ContentValues().apply {
             put("name", model.name)
             put("path", model.path)
@@ -503,12 +674,12 @@ class AkhmDb(context: Context) : SQLiteOpenHelper(context, "akhm_v2.db", null, 2
             put("size_bytes", model.sizeBytes)
             put("mmproj_path", model.mmprojPath)
         }
-        writableDatabase.insertWithOnConflict("models", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        return writableDatabase.insertWithOnConflict("models", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
     fun updateModelMmproj(modelId: Long, mmprojPath: String) {
         val cv = ContentValues().apply { put("mmproj_path", mmprojPath) }
-        writableDatabase.update("models", cv, "id=?", arrayOf(modelId.toString()))
+        writableDatabase.update("models", cv, "id = ?", arrayOf(modelId.toString()))
     }
 
     fun listModels(): List<LocalModel> {
@@ -517,21 +688,19 @@ class AkhmDb(context: Context) : SQLiteOpenHelper(context, "akhm_v2.db", null, 2
             while (c.moveToNext()) {
                 val p = c.getString(2)
                 if (File(p).exists()) {
-                    val mp = c.getString(5)
-                    val validMp = if (mp.isNotBlank() && File(mp).exists()) mp else ""
-                    out.add(LocalModel(c.getLong(0), c.getString(1), p, c.getString(3), c.getLong(4), validMp))
+                    out.add(LocalModel(c.getLong(0), c.getString(1), p, c.getString(3), c.getLong(4), c.getString(5)))
                 }
             }
         }
         return out
     }
 
-    fun deleteModel(id: Long, path: String) {
-        File(path).delete()
-        writableDatabase.delete("models", "id=?", arrayOf(id.toString()))
+    fun deleteModel(model: LocalModel) {
+        runCatching { File(model.path).delete() }
+        writableDatabase.delete("models", "id = ?", arrayOf(model.id.toString()))
     }
 
-    fun insertGalleryItem(item: SdGalleryItem) {
+    fun insertGalleryItem(item: SdGalleryItem): Long {
         val cv = ContentValues().apply {
             put("path", item.path)
             put("prompt", item.prompt)
@@ -541,7 +710,7 @@ class AkhmDb(context: Context) : SQLiteOpenHelper(context, "akhm_v2.db", null, 2
             put("seed", item.seed)
             put("created_at", item.createdAt)
         }
-        writableDatabase.insert("sd_gallery", null, cv)
+        return writableDatabase.insert("sd_gallery", null, cv)
     }
 
     fun listGallery(): List<SdGalleryItem> {
@@ -562,7 +731,7 @@ class AkhmDb(context: Context) : SQLiteOpenHelper(context, "akhm_v2.db", null, 2
 
 class AkhmCore(private val context: Context) {
     val db = AkhmDb(context)
-    private val prefs = context.getSharedPreferences("akhm_prefs", Context.MODE_PRIVATE)
+    private val prefs = context.getSharedPreferences("akhm_prefs_v2", Context.MODE_PRIVATE)
     private val nativeDispatcher = Executors.newSingleThreadExecutor { r ->
         Thread(r, "akhm-native").apply { priority = Thread.NORM_PRIORITY + 1 }
     }.asCoroutineDispatcher()
@@ -572,30 +741,35 @@ class AkhmCore(private val context: Context) {
         private set
     @Volatile var activeSdPath: String? = null
         private set
+    @Volatile var activeHasVision: Boolean = false
+        private set
+    @Volatile var lastTemplateOpenedThink: Boolean = false
+        private set
 
     init {
+        AkhmLogger.init(context)
         runCatching { PDFBoxResourceLoader.init(context.applicationContext) }
+            .onFailure { AkhmLogger.logError("PDFBOX", "PDFBoxResourceLoader init failed", it) }
     }
 
     fun nextGenId(): Long = genCounter.incrementAndGet()
 
-    fun isVisionLoaded(): Boolean = AkhmNative.llmAvailable && AkhmNative.nativeLlmHasVision()
-    fun lastLlmError(): String = if (AkhmNative.llmAvailable) AkhmNative.nativeLlmLastError() else "Native LLM unavailable."
-
     fun loadSettings(): InferenceSettings {
-        val def = InferenceSettings()
         return InferenceSettings(
-            temp = prefs.getFloat("temp", def.temp),
-            topP = prefs.getFloat("top_p", def.topP),
-            topK = prefs.getInt("top_k", def.topK),
-            repeatPenalty = prefs.getFloat("repeat_penalty", def.repeatPenalty),
-            nCtx = prefs.getInt("n_ctx", def.nCtx),
-            maxTokens = prefs.getInt("max_tokens", def.maxTokens),
-            kvQ8 = prefs.getBoolean("kv_q8", def.kvQ8),
-            useMmap = prefs.getBoolean("use_mmap", def.useMmap),
-            enableThinking = prefs.getBoolean("enable_thinking", def.enableThinking),
-            useVulkan = prefs.getBoolean("use_vulkan", def.useVulkan),
-            systemPrompt = prefs.getString("system_prompt", def.systemPrompt) ?: def.systemPrompt
+            temp = prefs.getFloat("temp", 0.6f),
+            topP = prefs.getFloat("top_p", 0.90f),
+            topK = prefs.getInt("top_k", 40),
+            repeatPenalty = prefs.getFloat("repeat_penalty", 1.1f),
+            nCtx = prefs.getInt("n_ctx", 4096),
+            maxTokens = prefs.getInt("max_tokens", 1024),
+            kvQ8 = prefs.getBoolean("kv_q8", true),
+            useMmap = prefs.getBoolean("use_mmap", true),
+            enableThinking = prefs.getBoolean("enable_thinking", false),
+            useVulkan = prefs.getBoolean("use_vulkan", false),
+            systemPrompt = prefs.getString(
+                "system_prompt",
+                "You are AKHM, a fast, accurate offline AI assistant. Be concise and direct."
+            ) ?: "You are AKHM, a fast, accurate offline AI assistant. Be concise and direct."
         )
     }
 
@@ -613,6 +787,24 @@ class AkhmCore(private val context: Context) {
             .putBoolean("use_vulkan", s.useVulkan)
             .putString("system_prompt", s.systemPrompt)
             .apply()
+    }
+
+    fun lastNativeError(): String {
+        return if (AkhmNative.llmAvailable) {
+            runCatching { AkhmNative.nativeLlmLastError() }.getOrDefault("")
+        } else ""
+    }
+
+    fun resolveMmprojPath(model: LocalModel, allModels: List<LocalModel>): String {
+        if (model.mmprojPath == "NONE") return ""
+        if (model.mmprojPath.isNotBlank() && File(model.mmprojPath).exists()) return model.mmprojPath
+        val mmprojs = allModels.filter { it.type == "MMPROJ" && File(it.path).exists() }
+        if (mmprojs.isEmpty()) return ""
+        if (mmprojs.size == 1) return mmprojs.first().path
+        val stem = model.name.lowercase().replace(Regex("[^a-z0-9]"), "").take(10)
+        return mmprojs.firstOrNull { m ->
+            m.name.lowercase().replace(Regex("[^a-z0-9]"), "").contains(stem.take(6))
+        }?.path ?: mmprojs.first().path
     }
 
     fun inspectDeviceHealth(): DeviceHealth {
@@ -684,7 +876,7 @@ class AkhmCore(private val context: Context) {
                 }
             }.getOrNull() ?: -1L
 
-            if (fileSize > 0 && modelsDir.usableSpace < fileSize + (256L * 1024 * 1024)) {
+            if (fileSize > 0L && modelsDir.usableSpace < fileSize + (256L * 1024 * 1024)) {
                 error("Insufficient free storage (${modelsDir.usableSpace / (1024 * 1024)} MB free).")
             }
 
@@ -715,7 +907,10 @@ class AkhmCore(private val context: Context) {
 
             val model = LocalModel(name = rawName, path = dest.absolutePath, type = expectedType, sizeBytes = dest.length())
             db.upsertModel(model)
+            AkhmLogger.logInfo("IMPORT", "Imported $expectedType: $rawName (${dest.length() / (1024 * 1024)} MB)")
             model
+        }.onFailure {
+            AkhmLogger.logError("IMPORT", "Model import failed ($expectedType)", it)
         }
     }
 
@@ -749,70 +944,106 @@ class AkhmCore(private val context: Context) {
                 ZipInputStream(stream).use { zis ->
                     var e = zis.nextEntry
                     while (e != null) {
-                        val kind = wanted[e.name]
-                        if (kind != null && AkhmValidators.isSafeZipPath(e.name)) {
-                            val base = File(e.name).name.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-                            val outFile = File(sdDir, base)
-                            val tmp = File(sdDir, "$base.tmp")
-                            FileOutputStream(tmp).use { fos -> zis.copyTo(fos, 1024 * 1024) }
-                            if (outFile.exists()) outFile.delete()
-                            tmp.renameTo(outFile)
-                            val m = LocalModel(name = base, path = outFile.absolutePath, type = kind, sizeBytes = outFile.length())
-                            db.upsertModel(m)
-                            imported.add(m)
+                        val targetType = wanted[e.name]
+                        if (targetType != null && AkhmValidators.isSafeZipPath(e.name)) {
+                            val baseName = File(e.name).name.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                            val dest = File(sdDir, baseName)
+                            val tmp = File(sdDir, "$baseName.tmp")
+                            FileOutputStream(tmp).use { out ->
+                                val buf = ByteArray(1024 * 1024)
+                                var n: Int
+                                while (zis.read(buf).also { n = it } != -1) {
+                                    out.write(buf, 0, n)
+                                }
+                                out.flush()
+                            }
+                            if (dest.exists()) dest.delete()
+                            if (tmp.renameTo(dest)) {
+                                val m = LocalModel(name = baseName, path = dest.absolutePath, type = targetType, sizeBytes = dest.length())
+                                db.upsertModel(m)
+                                imported.add(m)
+                            } else {
+                                tmp.delete()
+                            }
                         }
                         zis.closeEntry()
                         e = zis.nextEntry
                     }
                 }
             }
+            if (imported.isEmpty()) error("No runnable weights extracted from ZIP.")
             imported
+        }.onFailure {
+            AkhmLogger.logError("SD_ZIP", "SD ZIP import failed", it)
         }
     }
 
-    suspend fun extractAttachment(uri: Uri, kind: String): Result<ChatAttachment> = withContext(nativeDispatcher) {
+    suspend fun prepareAttachment(uri: Uri, kind: String): Result<ChatAttachment> = withContext(nativeDispatcher) {
         runCatching {
             val name = queryDisplayName(uri)
             when (kind) {
                 "IMAGE" -> {
-                    val dir = File(context.filesDir, "vision").apply { mkdirs() }
-                    val outFile = File(dir, "img_${System.currentTimeMillis()}.jpg")
-                    val rawBytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                        ?: error("Cannot read image.")
+                    val attDir = File(context.filesDir, "attachments").apply { mkdirs() }
+                    val outFile = File(attDir, "img_${System.currentTimeMillis()}.jpg")
+
+                    // OOM-proof 2-pass decode: read bounds first, then subsample before allocating Bitmap
                     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
-                    val maxDim = 1024
-                    var sample = 1
-                    while (bounds.outWidth / sample > maxDim || bounds.outHeight / sample > maxDim) {
-                        sample *= 2
+                    context.contentResolver.openInputStream(uri)?.use { inp ->
+                        BitmapFactory.decodeStream(inp, null, bounds)
+                    } ?: error("Cannot open selected image stream.")
+
+                    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                        error("Selected file is not a supported image format.")
                     }
-                    val decoded = BitmapFactory.decodeByteArray(
-                        rawBytes, 0, rawBytes.size,
-                        BitmapFactory.Options().apply { inSampleSize = sample }
-                    ) ?: error("Unsupported or corrupt image file.")
-                    val finalBmp = if (decoded.width > maxDim || decoded.height > maxDim) {
-                        val scale = maxDim.toFloat() / maxOf(decoded.width, decoded.height)
-                        val w = (decoded.width * scale).toInt().coerceAtLeast(1)
-                        val h = (decoded.height * scale).toInt().coerceAtLeast(1)
-                        Bitmap.createScaledBitmap(decoded, w, h, true).also {
-                            if (it != decoded) decoded.recycle()
+
+                    val maxEdge = 512
+                    val sample = AkhmValidators.computeInSampleSize(bounds.outWidth, bounds.outHeight, maxEdge)
+                    val decodeOpts = BitmapFactory.Options().apply {
+                        inSampleSize = sample
+                        inPreferredConfig = Bitmap.Config.ARGB_8888
+                    }
+                    val decoded = try {
+                        context.contentResolver.openInputStream(uri)?.use { inp ->
+                            BitmapFactory.decodeStream(inp, null, decodeOpts)
+                        }
+                    } catch (oom: OutOfMemoryError) {
+                        AkhmLogger.logError("IMAGE", "OOM decoding image ${bounds.outWidth}x${bounds.outHeight}", oom)
+                        error("Image too large for available RAM.")
+                    } ?: error("Cannot decode selected image.")
+
+                    val w = decoded.width.coerceAtLeast(1)
+                    val h = decoded.height.coerceAtLeast(1)
+                    val scale = if (maxOf(w, h) > maxEdge) maxEdge.toFloat() / maxOf(w, h).toFloat() else 1f
+                    val targetW = ((w * scale).toInt().coerceAtLeast(28) / 2) * 2
+                    val targetH = ((h * scale).toInt().coerceAtLeast(28) / 2) * 2
+                    val scaled = if (targetW != w || targetH != h) {
+                        Bitmap.createScaledBitmap(decoded, targetW, targetH, true).also {
+                            if (it !== decoded) decoded.recycle()
                         }
                     } else {
                         decoded
                     }
-                    FileOutputStream(outFile).use { fos ->
-                        finalBmp.compress(Bitmap.CompressFormat.JPEG, 92, fos)
+                    try {
+                        FileOutputStream(outFile).use { out ->
+                            if (!scaled.compress(Bitmap.CompressFormat.JPEG, 88, out)) {
+                                error("Failed to encode normalized JPEG.")
+                            }
+                            out.flush()
+                        }
+                    } finally {
+                        scaled.recycle()
                     }
-                    finalBmp.recycle()
+                    AkhmLogger.logInfo("IMAGE", "Prepared $name -> ${targetW}x${targetH} (${outFile.length() / 1024} KB)")
                     ChatAttachment(name = name, kind = "IMAGE", localPath = outFile.absolutePath)
                 }
                 "TXT" -> {
                     val text = context.contentResolver.openInputStream(uri)?.use { inp ->
                         BufferedReader(InputStreamReader(inp, Charsets.UTF_8)).use { br ->
                             val sb = StringBuilder()
-                            var line: String?
-                            while (br.readLine().also { line = it } != null && sb.length < 24_000) {
-                                sb.append(line).append('\n')
+                            val buf = CharArray(4096)
+                            var n: Int
+                            while (br.read(buf).also { n = it } != -1 && sb.length < 16_000) {
+                                sb.append(buf, 0, n)
                             }
                             sb.toString()
                         }
@@ -822,7 +1053,7 @@ class AkhmCore(private val context: Context) {
                 "DOCX" -> {
                     val xml = context.contentResolver.openInputStream(uri)?.use { inp ->
                         readDocxDocumentXml(inp)
-                    } ?: error("word/document.xml not found in DOCX.")
+                    } ?: error("Not a valid DOCX archive (missing word/document.xml).")
                     val text = AkhmValidators.extractDocxXmlText(xml, 16_000)
                     ChatAttachment(name = name, kind = "DOCX", extractedText = AkhmValidators.truncateToCharBudget(text, 16_000))
                 }
@@ -845,6 +1076,8 @@ class AkhmCore(private val context: Context) {
                 }
                 else -> error("Unsupported attachment type: $kind")
             }
+        }.onFailure {
+            AkhmLogger.logError("ATTACH", "Attachment prepare failed ($kind)", it)
         }
     }
 
@@ -864,28 +1097,41 @@ class AkhmCore(private val context: Context) {
 
     // --- Mutual-Exclusion RAM Guard: never co-load LLM & SD ---
 
-    suspend fun loadLlmExclusive(model: LocalModel, settings: InferenceSettings): Boolean = withContext(nativeDispatcher) {
-        if (!AkhmNative.llmAvailable) return@withContext false
+    suspend fun loadLlmExclusive(
+        model: LocalModel,
+        settings: InferenceSettings,
+        resolvedMmprojPath: String = model.mmprojPath
+    ): Boolean = withContext(nativeDispatcher) {
+        if (!AkhmNative.llmAvailable) {
+            AkhmLogger.logError("LLM", "libakhm_llm.so unavailable")
+            return@withContext false
+        }
         if (activeSdPath != null && AkhmNative.sdAvailable) {
             AkhmNative.nativeSdUnload()
             activeSdPath = null
         }
-        val resolvedMmproj = AkhmValidators.resolveMmprojForModel(model, db.listModels())
-            .takeIf { it.isNotBlank() && File(it).exists() }
-            .orEmpty()
         val health = inspectDeviceHealth()
-        val threads = if (health.thermalThrottled) 1 else health.bigCoreCount
+        val genThreads = if (health.thermalThrottled) 1 else health.bigCoreCount
+        val batchThreads = if (health.thermalThrottled) 2 else health.totalCores.coerceIn(genThreads, 8)
         val gpuLayers = if (settings.useVulkan && health.vulkanEligible) 99 else 0
+        val effectiveMmproj = if (resolvedMmprojPath == "NONE") "" else resolvedMmprojPath
         val ok = AkhmNative.nativeLlmLoad(
             modelPath = model.path,
-            mmprojPath = resolvedMmproj,
+            mmprojPath = effectiveMmproj,
             nCtx = settings.nCtx,
-            nThreads = threads,
+            nThreads = genThreads,
+            nThreadsBatch = batchThreads,
             useMmap = settings.useMmap,
             kvQ8 = settings.kvQ8,
             nGpuLayers = gpuLayers
         )
         activeLlmPath = if (ok) model.path else null
+        activeHasVision = if (ok) AkhmNative.nativeLlmHasVision() else false
+        if (ok) {
+            AkhmLogger.logInfo("LLM", "Loaded ${model.name} (vision=$activeHasVision, genT=$genThreads, batchT=$batchThreads, ctx=${settings.nCtx})")
+        } else {
+            AkhmLogger.logError("LLM", "Failed to load ${model.name}: ${lastNativeError()}")
+        }
         ok
     }
 
@@ -893,14 +1139,13 @@ class AkhmCore(private val context: Context) {
         genId: Long,
         history: List<ChatMessage>,
         settings: InferenceSettings,
-        onPromptPrepared: (startsInsideThink: Boolean) -> Unit,
+        imagePaths: List<String>,
         onToken: (ByteArray) -> Unit
     ): Float = withContext(nativeDispatcher) {
         if (!AkhmNative.llmAvailable || activeLlmPath == null) return@withContext -1f
-        val hasVision = AkhmNative.nativeLlmHasVision()
+        val validImages = imagePaths.filter { it.isNotBlank() && File(it).exists() }
         val roles = mutableListOf<String>()
         val contents = mutableListOf<String>()
-        val collectedImages = mutableListOf<String>()
 
         val sys = settings.systemPrompt.trim()
         if (sys.isNotBlank()) {
@@ -908,45 +1153,34 @@ class AkhmCore(private val context: Context) {
             contents.add(sys)
         }
 
-        for (m in history) {
+        val lastUserIdx = history.indexOfLast { it.role == "user" }
+        history.forEachIndexed { idx, m ->
             roles.add(m.role)
-            if (m.role == "user") {
-                val msgImages = if (hasVision) {
-                    m.imagePathList().filter { File(it).exists() }
-                } else {
-                    emptyList()
+            val baseText = if (m.role == "user" && m.llmPrompt.isNotBlank()) m.llmPrompt else m.content
+            val cleanText = AkhmValidators.sanitizeMediaMarkers(baseText)
+            if (idx == lastUserIdx && validImages.isNotEmpty() && activeHasVision) {
+                val markers = buildString {
+                    repeat(validImages.size) { append("<__media__>\n") }
                 }
-                val body = buildString {
-                    if (m.promptContext.isNotBlank()) {
-                        append(m.promptContext).append("\n\n")
-                    }
-                    repeat(msgImages.size) {
-                        append("<__media__>\n")
-                    }
-                    append(m.content)
-                }
-                collectedImages.addAll(msgImages)
-                contents.add(body)
+                contents.add(markers + cleanText)
             } else {
-                contents.add(m.content)
+                contents.add(cleanText)
             }
         }
 
         var prompt = AkhmNative.nativeLlmFormatChat(roles.toTypedArray(), contents.toTypedArray(), true)
-        val templateOpenedThink = prompt.trimEnd().endsWith("<think>", ignoreCase = true)
-        val startsInsideThink = if (!settings.enableThinking && templateOpenedThink) {
-            // Cleanly close template-opened thinking block so the model answers directly without /no_think leakage
+        val templateOpensThink = prompt.trimEnd().endsWith("<think>")
+        if (!settings.enableThinking && templateOpensThink) {
             prompt += "\n</think>\n"
-            false
+            lastTemplateOpenedThink = false
         } else {
-            templateOpenedThink
+            lastTemplateOpenedThink = templateOpensThink
         }
-        onPromptPrepared(startsInsideThink)
 
-        AkhmNative.nativeLlmGenerate(
+        val tps = AkhmNative.nativeLlmGenerate(
             genId = genId,
             prompt = prompt,
-            imagePaths = collectedImages.toTypedArray(),
+            imagePaths = if (activeHasVision) validImages.toTypedArray() else emptyArray(),
             maxTokens = settings.maxTokens,
             temp = settings.temp,
             topP = settings.topP,
@@ -954,6 +1188,10 @@ class AkhmCore(private val context: Context) {
             repeatPenalty = settings.repeatPenalty,
             callback = TokenCallback { bytes -> onToken(bytes) }
         )
+        if (tps < 0f) {
+            AkhmLogger.logError("LLM_GEN", "Generation failed (images=${validImages.size}, vision=$activeHasVision): ${lastNativeError()}")
+        }
+        tps
     }
 
     fun stopLlm(genId: Long) {
@@ -978,10 +1216,10 @@ class AkhmCore(private val context: Context) {
     ): Result<SdGalleryItem> = withContext(nativeDispatcher) {
         runCatching {
             if (!AkhmNative.sdAvailable) error("Stable Diffusion native library not included in this build.")
-            // Unload LLM first so 8 GB LMKD never kills the process
             if (activeLlmPath != null && AkhmNative.llmAvailable) {
                 AkhmNative.nativeLlmUnload()
                 activeLlmPath = null
+                activeHasVision = false
             }
             val health = inspectDeviceHealth()
             val threads = if (health.thermalThrottled) 1 else health.bigCoreCount
@@ -992,7 +1230,10 @@ class AkhmCore(private val context: Context) {
                 nThreads = threads,
                 runOnce = true
             )
-            if (!loaded) error("Failed to initialize Stable Diffusion context.")
+            if (!loaded) {
+                val err = runCatching { AkhmNative.nativeSdLastError() }.getOrDefault("")
+                error("Failed to initialize Stable Diffusion context. $err".trim())
+            }
             activeSdPath = checkpointPath
 
             val rgb = AkhmNative.nativeSdGenerate(
@@ -1008,7 +1249,7 @@ class AkhmCore(private val context: Context) {
                 loraStrength = loraStrength,
                 vaeTiling = true,
                 callback = SdProgressCallback { s, t -> onProgress(s, t) }
-            ) ?: error("Image generation failed or was cancelled.")
+            ) ?: error("Image generation failed or was cancelled. ${runCatching { AkhmNative.nativeSdLastError() }.getOrDefault("")}".trim())
 
             val pixels = IntArray(width * height)
             for (i in pixels.indices) {
@@ -1038,6 +1279,8 @@ class AkhmCore(private val context: Context) {
             AkhmNative.nativeSdUnload()
             activeSdPath = null
             item
+        }.onFailure {
+            AkhmLogger.logError("SD_GEN", "Stable Diffusion error", it)
         }
     }
 
@@ -1048,7 +1291,6 @@ class AkhmCore(private val context: Context) {
     fun shutdownAsync() {
         if (AkhmNative.llmAvailable) AkhmNative.nativeLlmStop(Long.MAX_VALUE)
         if (AkhmNative.sdAvailable) AkhmNative.nativeSdCancel()
-        // Non-blocking off-thread unload (fixes Critical F-01 ANR deadlock)
         nativeDispatcher.executor.execute {
             if (AkhmNative.llmAvailable) AkhmNative.nativeLlmUnload()
             if (AkhmNative.sdAvailable) AkhmNative.nativeSdUnload()
