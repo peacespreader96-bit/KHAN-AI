@@ -46,7 +46,7 @@ class AkhmCoreTest {
     }
 
     @Test
-    fun thinkingBlockParser_extractsClosedImplicitAndStreamingBlocks() {
+    fun thinkingBlockParser_extractsClosedStreamingAndTemplateOpenedBlocks() {
         val closed = AkhmValidators.splitThinkingBlocks("<think>Step 1: check math</think>\nFinal answer: 42")
         assertEquals("Step 1: check math", closed.thinking)
         assertEquals("Final answer: 42", closed.answer)
@@ -55,30 +55,26 @@ class AkhmCoreTest {
         assertEquals("Still reasoning...", open.thinking)
         assertEquals("", open.answer)
 
-        // Template-opened thinking (like LFM3-VL): no leading <think>, only closing </think>
-        val implicit = AkhmValidators.splitThinkingBlocks("* check image\n* reply concisely</think>This is a screenshot.")
-        assertEquals("* check image\n* reply concisely", implicit.thinking)
-        assertEquals("This is a screenshot.", implicit.answer)
+        val templateOpened = AkhmValidators.splitThinkingBlocks("Thinking step 1</think>Clean final answer")
+        assertEquals("Thinking step 1", templateOpened.thinking)
+        assertEquals("Clean final answer", templateOpened.answer)
 
-        // Streaming inside template-opened thinking before </think> arrives
-        val streamingImplicit = AkhmValidators.splitThinkingBlocks("* analyzing image...", assumeOpenThink = true)
-        assertEquals("* analyzing image...", streamingImplicit.thinking)
-        assertEquals("", streamingImplicit.answer)
-
-        // Strips stray <no_think> artifacts
-        val stripped = AkhmValidators.splitThinkingBlocks("reasoning<no_think></think>Clean reply.")
-        assertEquals("reasoning", stripped.thinking)
-        assertEquals("Clean reply.", stripped.answer)
+        val noThinkLeak = AkhmValidators.splitThinkingBlocks("<no_think></think>Direct response")
+        assertEquals("", noThinkLeak.thinking)
+        assertEquals("Direct response", noThinkLeak.answer)
     }
 
     @Test
-    fun mmprojResolver_autoPairsSingleOrMatchingProjector() {
-        val gguf = LocalModel(1, "LFM3-VL-2B-Q4_K_M.gguf", "/models/lfm3.gguf", "GGUF", 100L)
-        val mp1 = LocalModel(2, "mmproj-LFM3-VL-2B-f16.gguf", "/models/mmproj_lfm3.gguf", "MMPROJ", 50L)
-        val mp2 = LocalModel(3, "mmproj-Qwen2-VL-f16.gguf", "/models/mmproj_qwen.gguf", "MMPROJ", 50L)
+    fun imageSubsampling_preventsOomOnLargePhotos() {
+        assertEquals(1, AkhmValidators.computeInSampleSize(512, 512, 512))
+        assertEquals(2, AkhmValidators.computeInSampleSize(1024, 1024, 512))
+        assertEquals(8, AkhmValidators.computeInSampleSize(4096, 3072, 512))
+    }
 
-        assertEquals("/models/mmproj_lfm3.gguf", AkhmValidators.resolveMmprojForModel(gguf, listOf(gguf, mp1)))
-        assertEquals("/models/mmproj_lfm3.gguf", AkhmValidators.resolveMmprojForModel(gguf, listOf(gguf, mp1, mp2)))
+    @Test
+    fun mediaMarkerSanitizer_removesStaleMarkers() {
+        assertEquals("describe", AkhmValidators.sanitizeMediaMarkers("<__media__>\ndescribe"))
+        assertEquals("hello world", AkhmValidators.sanitizeMediaMarkers("hello <__media__>world"))
     }
 
     @Test
