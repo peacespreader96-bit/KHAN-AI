@@ -988,9 +988,11 @@ class AkhmCore(private val context: Context) {
 
                     // OOM-proof 2-pass decode: read bounds first, then subsample before allocating Bitmap
                     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    context.contentResolver.openInputStream(uri)?.use { inp ->
+                    val boundsStream = context.contentResolver.openInputStream(uri)
+                        ?: error("Cannot open selected image stream.")
+                    boundsStream.use { inp ->
                         BitmapFactory.decodeStream(inp, null, bounds)
-                    } ?: error("Cannot open selected image stream.")
+                    }
 
                     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
                         error("Selected file is not a supported image format.")
@@ -1223,6 +1225,11 @@ class AkhmCore(private val context: Context) {
             }
             val health = inspectDeviceHealth()
             val threads = if (health.thermalThrottled) 1 else health.bigCoreCount
+            val ckptSizeMb = File(checkpointPath).length() / (1024 * 1024)
+            AkhmLogger.logInfo("SD_GEN", "Starting SD load: ${File(checkpointPath).name} (${ckptSizeMb} MB), freeRam=${health.availRamMb} MB")
+            if (ckptSizeMb > 0 && health.availRamMb < ckptSizeMb + 350) {
+                error("Low RAM for ${ckptSizeMb} MB SD model (${health.availRamMb} MB free). Use a Q4/Q8 quantized SD 1.5 GGUF (<1.2 GB) instead of BF16/F16.")
+            }
             val loaded = AkhmNative.nativeSdLoad(
                 modelPath = checkpointPath,
                 vaePath = vaePath,
