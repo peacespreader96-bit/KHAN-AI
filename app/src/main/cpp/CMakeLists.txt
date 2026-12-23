@@ -43,10 +43,12 @@ target_link_libraries(akhm_llm PRIVATE
 target_compile_options(akhm_llm PRIVATE -O3 -fno-rtti -fexceptions)
 target_link_options(akhm_llm PRIVATE -Wl,--exclude-libs,ALL)
 
-# --- 2. stable-diffusion.cpp isolated inside libakhm_sd.so (zero ggml collision) ---
+# --- 2. stable-diffusion.cpp isolated inside libakhm_sd.so (upstream ggml compat) ---
 if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/stable-diffusion.cpp/CMakeLists.txt")
     set(SD_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
     set(SD_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+    set(SD_USE_UPSTREAM_GGML ON CACHE BOOL "" FORCE)
+    set(SD_GGML_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/llama.cpp/ggml" CACHE PATH "" FORCE)
     add_subdirectory(stable-diffusion.cpp sd_build EXCLUDE_FROM_ALL)
 
     add_library(akhm_sd SHARED akhm_native.cpp)
