@@ -297,7 +297,8 @@ private fun AkhmApp(core: AkhmCore) {
             streamingRaw = ""
             streamingStartsInThink = false
             if (tps < 0f) {
-                showToast("Generation error: ensure a GGUF model is loaded.")
+                val err = core.lastLlmError().ifBlank { "ensure a GGUF model is loaded." }
+                showToast("Generation error: $err")
             } else if (finalRaw.isNotBlank()) {
                 val parsed = AkhmValidators.splitThinkingBlocks(finalRaw, assumeOpenThink = promptInThink)
                 val finalAnswer = parsed.answer.ifBlank {
