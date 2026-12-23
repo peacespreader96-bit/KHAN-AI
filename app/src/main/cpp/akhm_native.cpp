@@ -43,6 +43,7 @@ struct LlmState {
     int n_ctx = 4096;
     int n_threads = 2;
     std::vector<llama_token> cached_tokens;
+    std::string last_error;
 
     std::atomic<int64_t> active_gen_id{0};
     std::atomic<int64_t> cancelled_gen_id{0};
@@ -127,8 +128,8 @@ Java_com_akhm_app_AkhmNative_nativeLlmLoad(
     llama_context_params cparams = llama_context_default_params();
     const int safe_ctx = std::clamp<int>(n_ctx, 512, 16384);
     cparams.n_ctx = static_cast<uint32_t>(safe_ctx);
-    cparams.n_batch = 512;
-    cparams.n_ubatch = 256;
+    cparams.n_batch = 1024;
+    cparams.n_ubatch = 1024;
     cparams.n_threads = std::clamp<int>(n_threads, 1, 8);
     cparams.n_threads_batch = cparams.n_threads;
 
@@ -198,6 +199,12 @@ Java_com_akhm_app_AkhmNative_nativeLlmHasVision(JNIEnv* /*env*/, jobject /*thiz*
 }
 
 JNIEXPORT jstring JNICALL
+Java_com_akhm_app_AkhmNative_nativeLlmLastError(JNIEnv* env, jobject /*thiz*/) {
+    std::lock_guard<std::mutex> lock(g_llm.mtx);
+    return env->NewStringUTF(g_llm.last_error.c_str());
+}
+
+JNIEXPORT jstring JNICALL
 Java_com_akhm_app_AkhmNative_nativeLlmFormatChat(
     JNIEnv* env, jobject /*thiz*/,
     jobjectArray jroles,
@@ -262,7 +269,9 @@ Java_com_akhm_app_AkhmNative_nativeLlmGenerate(
     if (!callback) return -1.0f;
 
     std::lock_guard<std::mutex> lock(g_llm.mtx);
+    g_llm.last_error.clear();
     if (!g_llm.model || !g_llm.ctx || !g_llm.vocab) {
+        g_llm.last_error = "No GGUF model loaded.";
         LOGE("nativeLlmGenerate called before model loaded");
         return -1.0f;
     }
@@ -303,28 +312,49 @@ Java_com_akhm_app_AkhmNative_nativeLlmGenerate(
         auto init_opt = mtmd_helper_init_opt_default();
         for (const auto& img_path : image_paths) {
             auto w = mtmd_helper_bitmap_init_from_file(g_llm.mtmd, img_path.c_str(), false, init_opt);
-            if (w.bitmap) bitmaps.push_back(w.bitmap);
-        }
-
-        if (!bitmaps.empty()) {
-            mtmd_input_text inp{};
-            inp.text = prompt.c_str();
-            inp.add_special = true;
-            inp.parse_special = true;
-
-            mtmd_input_chunks* chunks = mtmd_input_chunks_init();
-            int32_t tok_rc = mtmd_tokenize(g_llm.mtmd, chunks, &inp, bitmaps.data(), bitmaps.size());
-            int32_t eval_rc = -1;
-            if (tok_rc == 0) {
-                eval_rc = mtmd_helper_eval_chunks(g_llm.mtmd, g_llm.ctx, chunks, 0, 0, 256, true, &n_past);
-            }
-            mtmd_input_chunks_free(chunks);
-            for (auto* b : bitmaps) mtmd_bitmap_free(b);
-
-            if (tok_rc != 0 || eval_rc != 0) {
-                LOGE("Vision prefill failed (tok=%d, eval=%d)", tok_rc, eval_rc);
+            if (w.bitmap) {
+                bitmaps.push_back(w.bitmap);
+            } else {
+                for (auto* b : bitmaps) mtmd_bitmap_free(b);
+                g_llm.last_error = "Vision image decode failed for " + img_path;
+                LOGE("%s", g_llm.last_error.c_str());
                 return -1.0f;
             }
+        }
+
+        mtmd_input_text inp{};
+        inp.text = prompt.c_str();
+        inp.add_special = true;
+        inp.parse_special = true;
+
+        mtmd_input_chunks* chunks = mtmd_input_chunks_init();
+        int32_t tok_rc = mtmd_tokenize(g_llm.mtmd, chunks, &inp, bitmaps.data(), bitmaps.size());
+        size_t total_vis_tokens = (tok_rc == 0) ? mtmd_helper_get_n_tokens(chunks) : 0;
+        int32_t eval_rc = -1;
+        if (tok_rc == 0) {
+            if (static_cast<int>(total_vis_tokens) >= g_llm.n_ctx - 16) {
+                g_llm.last_error = "Image + prompt (" + std::to_string(total_vis_tokens) +
+                    " tokens) exceeds Context Length (" + std::to_string(g_llm.n_ctx) + "). Increase Context Length in Models.";
+                mtmd_input_chunks_free(chunks);
+                for (auto* b : bitmaps) mtmd_bitmap_free(b);
+                LOGE("%s", g_llm.last_error.c_str());
+                return -1.0f;
+            }
+            eval_rc = mtmd_helper_eval_chunks(g_llm.mtmd, g_llm.ctx, chunks, 0, 0, 1024, true, &n_past);
+        }
+        mtmd_input_chunks_free(chunks);
+        for (auto* b : bitmaps) mtmd_bitmap_free(b);
+
+        if (tok_rc != 0) {
+            g_llm.last_error = "Vision tokenize failed (rc=" + std::to_string(tok_rc) + ").";
+            LOGE("%s", g_llm.last_error.c_str());
+            return -1.0f;
+        }
+        if (eval_rc != 0) {
+            g_llm.last_error = "Vision eval failed (rc=" + std::to_string(eval_rc) +
+                ", tokens=" + std::to_string(total_vis_tokens) + "). Try disabling KV Cache Q8_0 in Models.";
+            LOGE("%s", g_llm.last_error.c_str());
+            return -1.0f;
         }
     } else {
         // --- Text-only prefill with KV cache prefix reuse ---
