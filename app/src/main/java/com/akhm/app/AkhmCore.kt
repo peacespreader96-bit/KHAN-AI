@@ -1,4 +1,3 @@
-```kotlin
 package com.akhm.app
 
 import android.app.ActivityManager
@@ -878,4 +877,3 @@ class AkhmCore(private val context: Context) {
         }
     }
 }
-```
