@@ -1,3 +1,4 @@
+```kotlin
 package com.akhm.app
 
 import android.app.ActivityManager
@@ -556,11 +557,11 @@ class AkhmCore(private val context: Context) {
             val dest = File(modelsDir, safeName)
             val tmp = File(modelsDir, "$safeName.tmp")
 
-            val fileSize = runCatching {
+            val fileSize: Long = runCatching {
                 context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
                     if (c.moveToFirst()) c.getLong(0) else -1L
                 }
-            }.getOrDefault(-1L)
+            }.getOrNull() ?: -1L
 
             if (fileSize > 0 && modelsDir.usableSpace < fileSize + (256L * 1024 * 1024)) {
                 error("Insufficient free storage (${modelsDir.usableSpace / (1024 * 1024)} MB free).")
@@ -877,3 +878,4 @@ class AkhmCore(private val context: Context) {
         }
     }
 }
+```
