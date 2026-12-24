@@ -15,8 +15,8 @@ android {
         applicationId = "com.akhm.app"
         minSdk = 28
         targetSdk = 36
-        versionCode = 2
-        versionName = "2.0.0"
+        versionCode = 3
+        versionName = "3.0.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -30,21 +30,39 @@ android {
                     "-DANDROID_STL=c++_shared",
                     "-DCMAKE_BUILD_TYPE=Release",
                     "-DGGML_NATIVE=OFF",
+                    "-DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16",
+                    "-DGGML_CPU_KLEIDIAI=ON",
+                    "-DGGML_CPU_REPACK=ON",
                     "-DGGML_OPENMP=OFF",
+                    "-DGGML_VULKAN=OFF",
                     "-DGGML_LLAMAFILE=OFF",
                     "-DGGML_BACKEND_DL=OFF",
-                    "-DGGML_CPU_KLEIDIAI=ON",
                     "-DLLAMA_OPENSSL=OFF",
+                    "-DLLAMA_SUBPROCESS=OFF",
                     "-DLLAMA_BUILD_TESTS=OFF",
                     "-DLLAMA_BUILD_EXAMPLES=OFF",
                     "-DLLAMA_BUILD_SERVER=OFF",
                     "-DLLAMA_BUILD_COMMON=OFF",
                     "-DLLAMA_BUILD_TOOLS=OFF",
                     "-DMTMD_VIDEO=OFF",
-                    "-DSD_BUILD_EXAMPLES=OFF",
                     "-DBUILD_SHARED_LIBS=OFF"
                 )
-                cppFlags += listOf("-std=c++20", "-O3")
+                cFlags += listOf(
+                    "-O3",
+                    "-ffunction-sections",
+                    "-fdata-sections",
+                    "-fvisibility=hidden",
+                    "-DNDEBUG"
+                )
+                cppFlags += listOf(
+                    "-std=c++20",
+                    "-O3",
+                    "-ffunction-sections",
+                    "-fdata-sections",
+                    "-fvisibility=hidden",
+                    "-fvisibility-inlines-hidden",
+                    "-DNDEBUG"
+                )
             }
         }
     }
@@ -68,6 +86,9 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            ndk {
+                debugSymbolLevel = "NONE"
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -96,6 +117,9 @@ android {
     }
 
     packaging {
+        jniLibs {
+            useLegacyPackaging = false
+        }
         resources {
             excludes += listOf(
                 "META-INF/DEPENDENCIES",
