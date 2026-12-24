@@ -134,7 +134,7 @@ object AkhmLogger {
             writeLine("ERROR", "CRASH", "Uncaught exception on thread '${thread.name}'", throwable, syncDisk = true)
             prevHandler?.uncaughtException(thread, throwable)
         }
-        logInfo("INIT", "AKHM Engine v3.1 ready (Android ${Build.VERSION.RELEASE}, SDK ${Build.VERSION.SDK_INT}, ${Build.MODEL})")
+        logInfo("INIT", "AKHM Engine v3.3 ready (Android ${Build.VERSION.RELEASE}, SDK ${Build.VERSION.SDK_INT}, ${Build.MODEL})")
     }
 
     fun logInfo(tag: String, message: String) {
@@ -209,7 +209,7 @@ data class InferenceSettings(
     val temp: Float = 0.6f,
     val topP: Float = 0.90f,
     val topK: Int = 40,
-    val repeatPenalty: Float = 1.1f,
+    val repeatPenalty: Float = 1.0f, // Modern models (Qwen3/DeepSeek-R1/Gemma4/VL) recommend 1.0
     val nCtx: Int = 4096,
     val maxTokens: Int = 1024,
     val kvQ8: Boolean = false, // F16 KV is ~13% faster on ARM CPU at <=4K ctx; auto-switches to Q8_0 on >4K or tight RAM
@@ -751,7 +751,7 @@ class AkhmCore(private val context: Context) {
             temp = prefs.getFloat("temp", 0.6f),
             topP = prefs.getFloat("top_p", 0.90f),
             topK = prefs.getInt("top_k", 40),
-            repeatPenalty = prefs.getFloat("repeat_penalty", 1.1f),
+            repeatPenalty = prefs.getFloat("repeat_penalty_v33", 1.0f),
             nCtx = prefs.getInt("n_ctx", 4096),
             maxTokens = prefs.getInt("max_tokens", 1024),
             kvQ8 = prefs.getBoolean("kv_q8_v31", false),
@@ -772,7 +772,7 @@ class AkhmCore(private val context: Context) {
             .putFloat("temp", s.temp)
             .putFloat("top_p", s.topP)
             .putInt("top_k", s.topK)
-            .putFloat("repeat_penalty", s.repeatPenalty)
+            .putFloat("repeat_penalty_v33", s.repeatPenalty)
             .putInt("n_ctx", s.nCtx)
             .putInt("max_tokens", s.maxTokens)
             .putBoolean("kv_q8_v31", s.kvQ8)
