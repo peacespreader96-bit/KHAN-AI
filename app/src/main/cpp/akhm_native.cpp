@@ -457,17 +457,21 @@ Java_com_akhm_app_AkhmNative_nativeLlmLoad(
         tpp_gen.strict_cpu = true;
     }
 
-    ggml_threadpool_params tpp_batch = ggml_threadpool_params_default(batch_threads);
-    tpp_batch.prio = GGML_SCHED_PRIO_MEDIUM;
-    tpp_batch.poll = 0;
+    // Avoid 8-thread big+LITTLE barrier stalls & futex sleep (poll=0) on short chat prefills.
+    // On 2+6 SoCs (Dimensity 900 / SD 732G), keep batch pool compact (max 4, HIGH prio, poll=50)
+    // and dynamically route short prompts (<=64 tokens) directly onto the pinned big-core tp_gen.
+    const int fast_batch_threads = std::min(batch_threads, std::max(gen_threads, 4));
+    ggml_threadpool_params tpp_batch = ggml_threadpool_params_default(fast_batch_threads);
+    tpp_batch.prio = GGML_SCHED_PRIO_HIGH;
+    tpp_batch.poll = 50;
     tpp_batch.strict_cpu = false;
 
     ggml_threadpool_t tp_gen = ggml_threadpool_new(&tpp_gen);
     ggml_threadpool_t tp_batch = ggml_threadpool_new(&tpp_batch);
     if (tp_gen && tp_batch) {
         llama_attach_threadpool(ctx, tp_gen, tp_batch);
-        LOGI("Attached threadpools: gen=%d (strict_big=%d, poll=50), batch=%d, kv=%s",
-             gen_threads, tpp_gen.strict_cpu ? 1 : 0, batch_threads, kv_q8 ? "Q8_0" : "F16");
+        LOGI("Attached threadpools: gen=%d (strict_big=%d, poll=50), batch=%d (poll=50), kv=%s",
+             gen_threads, tpp_gen.strict_cpu ? 1 : 0, fast_batch_threads, kv_q8 ? "Q8_0" : "F16");
     } else {
         if (tp_gen) { ggml_threadpool_free(tp_gen); tp_gen = nullptr; }
         if (tp_batch) { ggml_threadpool_free(tp_batch); tp_batch = nullptr; }
@@ -900,17 +904,26 @@ Java_com_akhm_app_AkhmNative_nativeLlmGenerate(
 
         llama_memory_t mem = llama_get_memory(g_llm.ctx);
         if (common == 0) {
-            llama_memory_clear(mem, true);
+            llama_memory_clear(mem, false);
         } else {
             // Check return value! Hybrid/recurrent/SWA models may reject partial seq_rm.
             if (!llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(common), -1)) {
                 LOGI("KV partial seq_rm rejected by model architecture; falling back to full clear");
-                llama_memory_clear(mem, true);
+                llama_memory_clear(mem, false);
                 common = 0;
             }
         }
         reused_tokens = common;
         evaluated_prompt_tokens = prompt_tokens.size() - common;
+
+        // Route short chat prefills (<=64 new tokens) onto the already-warm big-core tp_gen pool
+        // to eliminate A55 straggler stalls & threadpool wake latency on tiny prompts.
+        const bool use_gen_pool_for_prefill = (evaluated_prompt_tokens <= 64 && g_llm.tp_gen != nullptr);
+        if (use_gen_pool_for_prefill) {
+            llama_attach_threadpool(g_llm.ctx, g_llm.tp_gen, g_llm.tp_gen);
+        } else if (g_llm.tp_gen && g_llm.tp_batch) {
+            llama_attach_threadpool(g_llm.ctx, g_llm.tp_gen, g_llm.tp_batch);
+        }
 
         const int n_batch = 512;
         for (size_t i = common; i < prompt_tokens.size(); i += n_batch) {
@@ -923,6 +936,9 @@ Java_com_akhm_app_AkhmNative_nativeLlmGenerate(
                 g_llm.cached_tokens.clear();
                 return -1.0f;
             }
+        }
+        if (use_gen_pool_for_prefill && g_llm.tp_gen && g_llm.tp_batch) {
+            llama_attach_threadpool(g_llm.ctx, g_llm.tp_gen, g_llm.tp_batch);
         }
         g_llm.cached_tokens = prompt_tokens;
         n_past = static_cast<llama_pos>(prompt_tokens.size());
