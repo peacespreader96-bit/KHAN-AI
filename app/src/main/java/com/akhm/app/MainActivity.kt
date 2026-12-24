@@ -427,6 +427,8 @@ private fun AkhmApp(core: AkhmCore) {
             if (tps < 0f) {
                 val detail = core.lastNativeError().ifBlank { "Ensure a GGUF model is loaded." }
                 snackbar.showSnackbar("Generation error: $detail")
+            } else if (finalRaw.isBlank()) {
+                snackbar.showSnackbar("Model returned empty output (stopped immediately). Try toggling Think OFF or reloading.")
             } else if (updatedMsgs != null) {
                 messages = updatedMsgs
             }
