@@ -63,5 +63,7 @@ target_link_options(akhm_llm PRIVATE
     -Wl,--gc-sections
     -Wl,-z,max-page-size=16384
     -Wl,-z,common-page-size=16384
-    $<$CONFIG:Release:-Wl,--strip-all>
 )
+if(CMAKE_BUILD_TYPE STREQUAL "Release")
+    target_link_options(akhm_llm PRIVATE -Wl,--strip-all)
+endif()
