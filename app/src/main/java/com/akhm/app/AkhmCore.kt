@@ -17,6 +17,7 @@ import android.provider.OpenableColumns
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.text.PDFTextStripper
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.withContext
 import org.xml.sax.Attributes
@@ -298,7 +299,7 @@ data class InferenceSettings(
     val useMmap: Boolean = true,
     val enableThinking: Boolean = false,
     val useVulkan: Boolean = false,
-    val systemPrompt: String = "You are AKHM, a fast, accurate offline AI assistant. Be concise and direct."
+    val systemPrompt: String = ""
 )
 
 data class LocalModel(
@@ -766,10 +767,12 @@ class AkhmCore(private val context: Context) {
             useMmap = prefs.getBoolean("use_mmap", true),
             enableThinking = prefs.getBoolean("enable_thinking", false),
             useVulkan = prefs.getBoolean("use_vulkan", false),
-            systemPrompt = prefs.getString(
-                "system_prompt",
-                "You are AKHM, a fast, accurate offline AI assistant. Be concise and direct."
-            ) ?: "You are AKHM, a fast, accurate offline AI assistant. Be concise and direct."
+            systemPrompt = (prefs.getString("system_prompt", "") ?: "").let { saved ->
+                if (saved == "You are AKHM, a fast, accurate offline AI assistant. Be concise and direct.") {
+                    prefs.edit().putString("system_prompt", "").apply()
+                    ""
+                } else saved
+            }
         )
     }
 
@@ -978,7 +981,7 @@ class AkhmCore(private val context: Context) {
         }
     }
 
-    suspend fun prepareAttachment(uri: Uri, kind: String): Result<ChatAttachment> = withContext(nativeDispatcher) {
+    suspend fun prepareAttachment(uri: Uri, kind: String): Result<ChatAttachment> = withContext(Dispatchers.IO) {
         runCatching {
             val name = queryDisplayName(uri)
             when (kind) {
@@ -1131,6 +1134,10 @@ class AkhmCore(private val context: Context) {
         activeHasVision = if (ok) AkhmNative.nativeLlmHasVision() else false
         if (ok) {
             AkhmLogger.logInfo("LLM", "Loaded ${model.name} (vision=$activeHasVision, genT=$genThreads, batchT=$batchThreads, ctx=${settings.nCtx})")
+            val warn = lastNativeError()
+            if (warn.isNotBlank()) {
+                AkhmLogger.logError("LLM", "Post-load warning: $warn")
+            }
         } else {
             AkhmLogger.logError("LLM", "Failed to load ${model.name}: ${lastNativeError()}")
         }
@@ -1225,67 +1232,76 @@ class AkhmCore(private val context: Context) {
             }
             val health = inspectDeviceHealth()
             val threads = if (health.thermalThrottled) 1 else health.bigCoreCount
+            val safeW = (width.coerceIn(256, 768) / 8) * 8
+            val safeH = (height.coerceIn(256, 768) / 8) * 8
             val ckptSizeMb = File(checkpointPath).length() / (1024 * 1024)
-            AkhmLogger.logInfo("SD_GEN", "Starting SD load: ${File(checkpointPath).name} (${ckptSizeMb} MB), freeRam=${health.availRamMb} MB")
-            if (ckptSizeMb > 0 && health.availRamMb < ckptSizeMb + 350) {
-                error("Low RAM for ${ckptSizeMb} MB SD model (${health.availRamMb} MB free). Use a Q4/Q8 quantized SD 1.5 GGUF (<1.2 GB) instead of BF16/F16.")
+            val minHeadroomMb = if (taesdPath.isNotBlank()) 650L else 900L
+            AkhmLogger.logInfo("SD_GEN", "Starting SD load (mmap+lowRAM): ${File(checkpointPath).name} (${ckptSizeMb} MB), ${safeW}x${safeH}, freeRam=${health.availRamMb} MB")
+            if (health.availRamMb < minHeadroomMb) {
+                error("Low RAM (${health.availRamMb} MB free, need >= $minHeadroomMb MB). Close background apps or use a smaller quantized SD 1.5 GGUF.")
             }
-            val loaded = AkhmNative.nativeSdLoad(
-                modelPath = checkpointPath,
-                vaePath = vaePath,
-                taesdPath = taesdPath,
-                nThreads = threads,
-                runOnce = true
-            )
-            if (!loaded) {
-                val err = runCatching { AkhmNative.nativeSdLastError() }.getOrDefault("")
-                error("Failed to initialize Stable Diffusion context. $err".trim())
-            }
-            activeSdPath = checkpointPath
+            try {
+                val loaded = AkhmNative.nativeSdLoad(
+                    modelPath = checkpointPath,
+                    vaePath = vaePath,
+                    taesdPath = taesdPath,
+                    nThreads = threads,
+                    runOnce = true
+                )
+                if (!loaded) {
+                    val err = runCatching { AkhmNative.nativeSdLastError() }.getOrDefault("")
+                    error("Failed to initialize Stable Diffusion context. $err".trim())
+                }
+                activeSdPath = checkpointPath
 
-            val rgb = AkhmNative.nativeSdGenerate(
-                prompt = prompt,
-                negativePrompt = negativePrompt,
-                width = width,
-                height = height,
-                steps = steps,
-                cfgScale = cfgScale,
-                seed = seed,
-                samplerMethod = samplerMethod,
-                loraPath = loraPath,
-                loraStrength = loraStrength,
-                vaeTiling = true,
-                callback = SdProgressCallback { s, t -> onProgress(s, t) }
-            ) ?: error("Image generation failed or was cancelled. ${runCatching { AkhmNative.nativeSdLastError() }.getOrDefault("")}".trim())
+                val rgb = AkhmNative.nativeSdGenerate(
+                    prompt = prompt,
+                    negativePrompt = negativePrompt,
+                    width = safeW,
+                    height = safeH,
+                    steps = steps,
+                    cfgScale = cfgScale,
+                    seed = seed,
+                    samplerMethod = samplerMethod,
+                    loraPath = loraPath,
+                    loraStrength = loraStrength,
+                    vaeTiling = true,
+                    callback = SdProgressCallback { s, t -> onProgress(s, t) }
+                ) ?: error("Image generation failed or was cancelled. ${runCatching { AkhmNative.nativeSdLastError() }.getOrDefault("")}".trim())
 
-            val pixels = IntArray(width * height)
-            for (i in pixels.indices) {
-                val base = i * 3
-                if (base + 2 < rgb.size) {
+                val expectedBytes = safeW * safeH * 3
+                if (rgb.size < expectedBytes) {
+                    error("Unexpected RGB output (${rgb.size} bytes for ${safeW}x${safeH}).")
+                }
+
+                val pixels = IntArray(safeW * safeH)
+                for (i in pixels.indices) {
+                    val base = i * 3
                     val r = rgb[base].toInt() and 0xFF
                     val g = rgb[base + 1].toInt() and 0xFF
                     val b = rgb[base + 2].toInt() and 0xFF
                     pixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
                 }
-            }
-            val bmp = Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
-            val galDir = File(context.filesDir, "gallery").apply { mkdirs() }
-            val outFile = File(galDir, "sd_${System.currentTimeMillis()}.png")
-            FileOutputStream(outFile).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
-            bmp.recycle()
+                val bmp = Bitmap.createBitmap(pixels, safeW, safeH, Bitmap.Config.ARGB_8888)
+                val galDir = File(context.filesDir, "gallery").apply { mkdirs() }
+                val outFile = File(galDir, "sd_${System.currentTimeMillis()}.png")
+                FileOutputStream(outFile).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                bmp.recycle()
 
-            val item = SdGalleryItem(
-                path = outFile.absolutePath,
-                prompt = prompt,
-                width = width,
-                height = height,
-                steps = steps,
-                seed = seed
-            )
-            db.insertGalleryItem(item)
-            AkhmNative.nativeSdUnload()
-            activeSdPath = null
-            item
+                val item = SdGalleryItem(
+                    path = outFile.absolutePath,
+                    prompt = prompt,
+                    width = safeW,
+                    height = safeH,
+                    steps = steps,
+                    seed = seed
+                )
+                db.insertGalleryItem(item)
+                item
+            } finally {
+                AkhmNative.nativeSdUnload()
+                activeSdPath = null
+            }
         }.onFailure {
             AkhmLogger.logError("SD_GEN", "Stable Diffusion error", it)
         }
