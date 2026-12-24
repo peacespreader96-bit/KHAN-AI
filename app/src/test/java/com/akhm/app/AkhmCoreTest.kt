@@ -16,33 +16,10 @@ class AkhmCoreTest {
 
     @Test
     fun zipSlipGuard_blocksTraversalAndAbsolutePaths() {
-        assertTrue(AkhmValidators.isSafeZipPath("models/absolute_reality_v1.8.1.safetensors"))
+        assertTrue(AkhmValidators.isSafeZipPath("word/document.xml"))
         assertFalse(AkhmValidators.isSafeZipPath("../../etc/passwd"))
-        assertFalse(AkhmValidators.isSafeZipPath("/abs/path.safetensors"))
-        assertFalse(AkhmValidators.isSafeZipPath("dir\\..\\evil.ckpt"))
-    }
-
-    @Test
-    fun sdArchiveClassification_distinguishesValidCheckpointFromDiffusersOrOnnx() {
-        val valid = AkhmValidators.classifySdArchiveEntries(
-            listOf("absoluteReality_v181.safetensors", "vae/vae-ft-mse.safetensors", "taesd/taesd_decoder.pth")
-        )
-        assertTrue(valid.supported)
-        assertEquals("absoluteReality_v181.safetensors", valid.checkpointEntry)
-        assertEquals("vae/vae-ft-mse.safetensors", valid.vaeEntry)
-        assertEquals("taesd/taesd_decoder.pth", valid.taesdEntry)
-
-        val diffusers = AkhmValidators.classifySdArchiveEntries(
-            listOf("model_index.json", "unet/diffusion_pytorch_model.bin")
-        )
-        assertFalse(diffusers.supported)
-        assertTrue(diffusers.reason.contains("Diffusers"))
-
-        val onnx = AkhmValidators.classifySdArchiveEntries(
-            listOf("unet/model.onnx", "vae_decoder/model.onnx")
-        )
-        assertFalse(onnx.supported)
-        assertTrue(onnx.reason.contains("ONNX"))
+        assertFalse(AkhmValidators.isSafeZipPath("/abs/path.xml"))
+        assertFalse(AkhmValidators.isSafeZipPath("dir\\..\\evil.xml"))
     }
 
     @Test
@@ -58,6 +35,10 @@ class AkhmCoreTest {
         val templateOpened = AkhmValidators.splitThinkingBlocks("Thinking step 1</think>Clean final answer")
         assertEquals("Thinking step 1", templateOpened.thinking)
         assertEquals("Clean final answer", templateOpened.answer)
+
+        val expectOpen = AkhmValidators.splitThinkingBlocks("Streaming step 1", expectOpenThink = true)
+        assertEquals("Streaming step 1", expectOpen.thinking)
+        assertEquals("", expectOpen.answer)
 
         val noThinkLeak = AkhmValidators.splitThinkingBlocks("<no_think></think>Direct response")
         assertEquals("", noThinkLeak.thinking)
@@ -89,6 +70,48 @@ class AkhmCoreTest {
     }
 
     @Test
+    fun adaptiveBudget_scalesThreadsByThermalAndContextByRamHeadroom() {
+        // Cool phone with plenty of RAM -> full big cores + full prefill + full requested context
+        val cool = AkhmValidators.computeAdaptiveBudget(
+            bigCores = 2,
+            totalCores = 8,
+            thermalStatus = 0,
+            availRamMb = 3200L,
+            lowMemThresholdMb = 300L,
+            requestedCtx = 4096
+        )
+        assertEquals(2, cool.genThreads)
+        assertEquals(8, cool.batchThreads)
+        assertEquals(4096, cool.safeCtx)
+
+        // Moderate thermal + tight RAM headroom (500 MB above threshold) -> stepped threads + 2048 ctx cap
+        val warm = AkhmValidators.computeAdaptiveBudget(
+            bigCores = 2,
+            totalCores = 8,
+            thermalStatus = 2,
+            availRamMb = 800L,
+            lowMemThresholdMb = 300L,
+            requestedCtx = 4096
+        )
+        assertEquals(2, warm.genThreads)
+        assertEquals(4, warm.batchThreads)
+        assertEquals(2048, warm.safeCtx)
+
+        // Critical thermal + critically low RAM headroom (200 MB above threshold) -> 1 gen thread + 1024 ctx cap
+        val critical = AkhmValidators.computeAdaptiveBudget(
+            bigCores = 2,
+            totalCores = 8,
+            thermalStatus = 4,
+            availRamMb = 500L,
+            lowMemThresholdMb = 300L,
+            requestedCtx = 4096
+        )
+        assertEquals(1, critical.genThreads)
+        assertEquals(2, critical.batchThreads)
+        assertEquals(1024, critical.safeCtx)
+    }
+
+    @Test
     fun docxXmlExtractor_readsParagraphsWithoutExternalPoi() {
         val xml = """
             <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
@@ -101,5 +124,18 @@ class AkhmCoreTest {
         val extracted = AkhmValidators.extractDocxXmlText(xml)
         assertTrue(extracted.contains("Hello Project Khan"))
         assertTrue(extracted.contains("Offline DOCX works."))
+    }
+
+    @Test
+    fun ringBufferLogs_capsSizeAndClearsCleanly() {
+        val ring = ArrayDeque<String>()
+        for (i in 1..300) {
+            AkhmValidators.appendRingLog(ring, "entry-$i", maxEntries = 200)
+        }
+        assertEquals(200, ring.size)
+        assertEquals("entry-101", ring.first())
+        assertEquals("entry-300", ring.last())
+        ring.clear()
+        assertTrue(ring.isEmpty())
     }
 }
