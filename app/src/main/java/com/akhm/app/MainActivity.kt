@@ -230,6 +230,7 @@ private fun AkhmApp(core: AkhmCore) {
                 lowMemThresholdMb = 0L,
                 totalRamMb = 0L,
                 thermalStatus = 0,
+                thermalHeadroom = Float.NaN,
                 thermalLabel = "Checking...",
                 thermalThrottled = false
             )
@@ -244,6 +245,9 @@ private fun AkhmApp(core: AkhmCore) {
 
     var activeLlm by remember { mutableStateOf<LocalModel?>(null) }
     var hasVision by remember { mutableStateOf(false) }
+    var supportsThinking by remember { mutableStateOf(false) }
+    var thinkingStyle by remember { mutableStateOf("NONE") }
+    var lastMetrics by remember { mutableStateOf<InferenceMetrics?>(null) }
     var llmLoading by remember { mutableStateOf(false) }
     var generating by remember { mutableStateOf(false) }
     var activeGenId by remember { mutableLongStateOf(0L) }
@@ -328,9 +332,15 @@ private fun AkhmApp(core: AkhmCore) {
             if (ok) {
                 activeLlm = model
                 hasVision = core.activeHasVision
+                supportsThinking = core.activeSupportsThinking
+                thinkingStyle = core.activeThinkingStyle
+                lastMetrics = null
             } else {
                 activeLlm = null
                 hasVision = false
+                supportsThinking = false
+                thinkingStyle = "NONE"
+                lastMetrics = null
                 val err = core.lastNativeError().ifBlank { "Check RAM or file integrity." }
                 snackbar.showSnackbar("Failed to load ${model.name}: $err")
             }
@@ -391,9 +401,11 @@ private fun AkhmApp(core: AkhmCore) {
                 }
             }
 
+            lastMetrics = core.lastMetrics
             val finalRaw = utf8Accum.toString("UTF-8")
             val updatedMsgs = if (tps >= 0f && finalRaw.isNotBlank()) {
-                val split = AkhmValidators.splitThinkingBlocks(finalRaw, core.lastTemplateOpenedThink)
+                val expectOpen = supportsThinking && settings.enableThinking && core.lastTemplateOpenedThink
+                val split = AkhmValidators.splitThinkingBlocks(finalRaw, expectOpen)
                 withContext(Dispatchers.IO) {
                     core.db.insertMessage(
                         ChatMessage(
@@ -663,12 +675,14 @@ private fun AkhmApp(core: AkhmCore) {
                         }
                     },
                     actions = {
-                        FilterChip(
-                            selected = settings.enableThinking,
-                            onClick = { settings = settings.copy(enableThinking = !settings.enableThinking) },
-                            label = { Text(if (settings.enableThinking) "Think ON" else "Think OFF") },
-                            modifier = Modifier.padding(end = 8.dp)
-                        )
+                        if (activeLlm != null && supportsThinking) {
+                            FilterChip(
+                                selected = settings.enableThinking,
+                                onClick = { settings = settings.copy(enableThinking = !settings.enableThinking) },
+                                label = { Text(if (settings.enableThinking) "Think ON" else "Think OFF") },
+                                modifier = Modifier.padding(end = 8.dp)
+                            )
+                        }
                     }
                 )
             },
@@ -695,7 +709,8 @@ private fun AkhmApp(core: AkhmCore) {
                         generating = generating,
                         llmLoading = llmLoading,
                         streamingFlow = streamingFlow,
-                        expectOpenThink = core.lastTemplateOpenedThink,
+                        expectOpenThink = supportsThinking && settings.enableThinking && core.lastTemplateOpenedThink,
+                        thinkingActive = supportsThinking && settings.enableThinking,
                         inputText = inputText,
                         onInputChange = { inputText = it },
                         attachments = pendingAttachments,
@@ -737,6 +752,7 @@ private fun AkhmApp(core: AkhmCore) {
                         mmprojByModelId = mmprojByModelId,
                         activeLlm = activeLlm,
                         hasVision = hasVision,
+                        supportsThinking = supportsThinking,
                         llmLoading = llmLoading,
                         settings = settings,
                         deviceHealth = deviceHealth,
@@ -762,6 +778,9 @@ private fun AkhmApp(core: AkhmCore) {
                             if (activeLlm?.id == model.id) {
                                 activeLlm = null
                                 hasVision = false
+                                supportsThinking = false
+                                thinkingStyle = "NONE"
+                                lastMetrics = null
                                 core.shutdownAsync()
                             }
                             scope.launch {
@@ -772,12 +791,17 @@ private fun AkhmApp(core: AkhmCore) {
                     )
                     2 -> DeviceGuardTab(
                         health = deviceHealth,
+                        thinkingStyle = thinkingStyle,
+                        lastMetrics = lastMetrics,
                         logPreview = logPreview,
                         onRefresh = { refreshTelemetryAsync() },
                         onCopyDiag = {
+                            val benchStr = lastMetrics?.let { m ->
+                                "\nLast Run: TTFT ${"%.0f".format(m.ttftMs)} ms | pp ${"%.1f".format(m.prefillTps)} tok/s | tg ${"%.1f".format(m.decodeTps)} tok/s | KV hit ${m.reusedTokens}/${m.promptTokens}t"
+                            }.orEmpty()
                             val report = "SoC: ${deviceHealth.socLabel}\nBig Cores: ${deviceHealth.bigCoreCount}/${deviceHealth.totalCores}\n" +
                                 "RAM: ${deviceHealth.availRamMb}/${deviceHealth.totalRamMb} MB (LMKD threshold: ${deviceHealth.lowMemThresholdMb} MB)\n" +
-                                "Thermal: ${deviceHealth.thermalLabel}"
+                                "Thermal: ${deviceHealth.thermalLabel}\nThinking: $thinkingStyle$benchStr"
                             copyToClipboard(ctx, report)
                         },
                         onCopyLogs = {
@@ -850,6 +874,7 @@ private fun ChatTab(
     llmLoading: Boolean,
     streamingFlow: StateFlow<String>,
     expectOpenThink: Boolean,
+    thinkingActive: Boolean,
     inputText: String,
     onInputChange: (String) -> Unit,
     attachments: List<ChatAttachment>,
@@ -901,7 +926,7 @@ private fun ChatTab(
                             Text("Ready for Offline AI", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                             Spacer(Modifier.height(6.dp))
                             Text(
-                                "Tap the model selector at the top to switch GGUF models, toggle Think ON/OFF for reasoning, or attach images and PDF/DOCX/TXT files.",
+                                "Tap the model selector at the top to switch GGUF models, use Think ON/OFF when a reasoning model is loaded, or attach images and PDF/DOCX/TXT files.",
                                 style = MaterialTheme.typography.bodyMedium
                             )
                         }
@@ -926,6 +951,7 @@ private fun ChatTab(
                     StreamingAssistantBubble(
                         streamingFlow = streamingFlow,
                         expectOpenThink = expectOpenThink,
+                        thinkingActive = thinkingActive,
                         onTextGrew = {
                             if (isNearBottom) {
                                 val total = listState.layoutInfo.totalItemsCount
@@ -1016,6 +1042,7 @@ private fun ChatTab(
 private fun StreamingAssistantBubble(
     streamingFlow: StateFlow<String>,
     expectOpenThink: Boolean,
+    thinkingActive: Boolean,
     onTextGrew: suspend () -> Unit
 ) {
     val raw by streamingFlow.collectAsState()
@@ -1069,7 +1096,8 @@ private fun StreamingAssistantBubble(
                     if (split.answer.isNotBlank()) Spacer(Modifier.height(8.dp))
                 }
                 // Plain text during active streaming for zero-jank 60fps; full Markdown runs once finalized
-                val display = split.answer.ifBlank { if (split.thinking.isBlank()) "Thinking..." else "" }
+                val waitLabel = if (thinkingActive) "Thinking..." else "Generating..."
+                val display = split.answer.ifBlank { if (split.thinking.isBlank()) waitLabel else "" }
                 if (display.isNotBlank()) {
                     Text(text = display, style = MaterialTheme.typography.bodyMedium)
                 }
@@ -1307,6 +1335,7 @@ private fun ModelsTab(
     mmprojByModelId: Map<Long, String>,
     activeLlm: LocalModel?,
     hasVision: Boolean,
+    supportsThinking: Boolean,
     llmLoading: Boolean,
     settings: InferenceSettings,
     deviceHealth: DeviceHealth,
@@ -1358,7 +1387,9 @@ private fun ModelsTab(
                             TextButton(onClick = { onLoadLlm(m) }, enabled = !llmLoading) {
                                 Text(
                                     when {
+                                        isActive && hasVision && supportsThinking -> "Loaded + VL + Think"
                                         isActive && hasVision -> "Loaded + VL"
+                                        isActive && supportsThinking -> "Loaded + Think"
                                         isActive -> "Reload"
                                         else -> "Load"
                                     }
@@ -1430,7 +1461,7 @@ private fun ModelsTab(
         LabeledSlider("Context Length", settings.nCtx.toFloat(), 1024f..8192f, intFmt = true) { onSettingsChange(settings.copy(nCtx = (it.roundToInt() / 512) * 512)) }
         LabeledSlider("Max Output Tokens", settings.maxTokens.toFloat(), 128f..2048f, intFmt = true) { onSettingsChange(settings.copy(maxTokens = (it.roundToInt() / 64) * 64)) }
 
-        LabeledSwitch("KV Cache Q8_0 + Flash Attention", settings.kvQ8) { onSettingsChange(settings.copy(kvQ8 = it)) }
+        LabeledSwitch("Force KV Cache Q8_0 (Auto >4K / Low RAM)", settings.kvQ8) { onSettingsChange(settings.copy(kvQ8 = it)) }
         LabeledSwitch("Use mmap Fast Loading", settings.useMmap) { onSettingsChange(settings.copy(useMmap = it)) }
         LabeledSwitch(
             label = if (settings.visionMaxTokens <= 256) "Vision Speed Mode (Fast 256 tokens)" else "Vision Speed Mode (Detailed 512 tokens)",
@@ -1444,6 +1475,8 @@ private fun ModelsTab(
 @Composable
 private fun DeviceGuardTab(
     health: DeviceHealth,
+    thinkingStyle: String,
+    lastMetrics: InferenceMetrics?,
     logPreview: String,
     onRefresh: () -> Unit,
     onCopyDiag: () -> Unit,
@@ -1461,7 +1494,17 @@ private fun DeviceGuardTab(
                 DiagRow("CPU Cores (Big / Total)", "${health.bigCoreCount} Big / ${health.totalCores} Total")
                 DiagRow("Free / Total RAM", "${health.availRamMb} MB / ${health.totalRamMb} MB")
                 DiagRow("Thermal Governor", health.thermalLabel)
+                if (!health.thermalHeadroom.isNaN() && health.thermalHeadroom > 0f) {
+                    DiagRow("Thermal Headroom (10s)", "${"%.2f".format(health.thermalHeadroom)}")
+                }
+                DiagRow("Thinking Capability", if (thinkingStyle != "NONE") "Supported ($thinkingStyle)" else "None (Standard Model)")
                 DiagRow("LLM Engine", if (AkhmNative.llmAvailable) "llama.cpp + KleidiAI + mtmd (ARMv8.2)" else "Unavailable")
+                if (lastMetrics != null) {
+                    HorizontalDivider()
+                    DiagRow("Last TTFT", "${"%.0f".format(lastMetrics.ttftMs)} ms")
+                    DiagRow("Prefill / Decode", "${"%.1f".format(lastMetrics.prefillTps)} / ${"%.1f".format(lastMetrics.decodeTps)} tok/s")
+                    DiagRow("KV Prefix Reused", "${lastMetrics.reusedTokens} / ${lastMetrics.promptTokens} tokens")
+                }
             }
         }
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
