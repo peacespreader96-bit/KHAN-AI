@@ -15,8 +15,8 @@ android {
         applicationId = "com.akhm.app"
         minSdk = 28
         targetSdk = 36
-        versionCode = 4
-        versionName = "3.1.0"
+        versionCode = 6
+        versionName = "3.3.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -42,7 +42,7 @@ android {
                     "-DLLAMA_BUILD_TESTS=OFF",
                     "-DLLAMA_BUILD_EXAMPLES=OFF",
                     "-DLLAMA_BUILD_SERVER=OFF",
-                    "-DLLAMA_BUILD_COMMON=OFF",
+                    "-DLLAMA_BUILD_COMMON=ON",
                     "-DLLAMA_BUILD_TOOLS=OFF",
                     "-DMTMD_VIDEO=OFF",
                     "-DBUILD_SHARED_LIBS=OFF"
