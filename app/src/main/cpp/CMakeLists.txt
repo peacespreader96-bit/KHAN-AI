@@ -22,7 +22,7 @@ set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
 set(GGML_LLAMAFILE OFF CACHE BOOL "" FORCE)
 set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
 
-# --- llama.cpp + common (full Jinja2 chat templates for EVERY GGUF) + libmtmd (Vision) ---
+# --- llama.cpp + upstream Jinja2 common + libmtmd (Vision) ---
 set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
@@ -30,11 +30,17 @@ set(LLAMA_BUILD_COMMON ON CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
 set(LLAMA_OPENSSL OFF CACHE BOOL "" FORCE)
 set(LLAMA_SUBPROCESS OFF CACHE BOOL "" FORCE)
-set(LLAMA_CURL OFF CACHE BOOL "" FORCE)
 set(MTMD_VIDEO OFF CACHE BOOL "" FORCE)
 
 add_subdirectory(llama.cpp llama_build EXCLUDE_FROM_ALL)
 add_subdirectory(llama.cpp/tools/mtmd mtmd_build EXCLUDE_FROM_ALL)
+
+# Support both older target name (`common`) and newer upstream target name (`llama-common`)
+if(TARGET llama-common)
+    set(AKHM_COMMON_TARGET llama-common)
+else()
+    set(AKHM_COMMON_TARGET common)
+endif()
 
 add_library(akhm_llm SHARED akhm_native.cpp)
 target_compile_definitions(akhm_llm PRIVATE AKHM_BUILD_LLM=1)
@@ -46,7 +52,7 @@ target_include_directories(akhm_llm PRIVATE
 )
 target_link_libraries(akhm_llm PRIVATE
     llama
-    common
+    ${AKHM_COMMON_TARGET}
     mtmd
     ggml
     log
@@ -54,7 +60,7 @@ target_link_libraries(akhm_llm PRIVATE
 )
 target_compile_options(akhm_llm PRIVATE
     -O3
-    -fno-rtti
+    -frtti
     -fexceptions
     -ffunction-sections
     -fdata-sections
