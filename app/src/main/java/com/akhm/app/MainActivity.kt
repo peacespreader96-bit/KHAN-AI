@@ -232,7 +232,7 @@ private fun AkhmApp(core: AkhmCore) {
     }
 
     fun loadLlmModel(model: LocalModel) {
-        if (llmLoading || generating) return
+        if (llmLoading || generating || sdGenerating) return
         scope.launch {
             llmLoading = true
             val resolvedMmproj = core.resolveMmprojPath(model, models)
@@ -241,9 +241,9 @@ private fun AkhmApp(core: AkhmCore) {
             if (ok) {
                 activeLlm = model
                 hasVision = core.activeHasVision
-                val vLabel = if (hasVision) " + Vision" else ""
-                snackbar.showSnackbar("Loaded ${model.name}$vLabel")
             } else {
+                activeLlm = null
+                hasVision = false
                 val err = core.lastNativeError().ifBlank { "Check RAM or file integrity." }
                 snackbar.showSnackbar("Failed to load ${model.name}: $err")
             }
@@ -256,11 +256,10 @@ private fun AkhmApp(core: AkhmCore) {
             val ok = AkhmLogger.setLogDirectory(ctx, uri)
             logFolderLabel = AkhmLogger.getLogFolderLabel(ctx)
             logPreview = AkhmLogger.readRecentLogs(ctx)
-            scope.launch {
-                snackbar.showSnackbar(
-                    if (ok) "Global logger linked to selected folder (akhm_debug_log.txt)."
-                    else "Could not bind selected folder; using app private log."
-                )
+            if (!ok) {
+                scope.launch {
+                    snackbar.showSnackbar("Could not bind selected folder; using app private log.")
+                }
             }
         }
     }
@@ -273,9 +272,8 @@ private fun AkhmApp(core: AkhmCore) {
                 } else {
                     core.importModelAtomic(uri, pendingImportType).map { 1 }
                 }
-                res.onSuccess { count ->
+                res.onSuccess {
                     refreshDb()
-                    snackbar.showSnackbar("Imported $count model asset(s).")
                 }.onFailure { err ->
                     snackbar.showSnackbar(err.message ?: "Import failed.")
                 }
@@ -288,9 +286,6 @@ private fun AkhmApp(core: AkhmCore) {
             scope.launch {
                 core.prepareAttachment(uri, pendingAttachKind).onSuccess { att ->
                     pendingAttachments = pendingAttachments + att
-                    if (att.kind == "IMAGE" && !hasVision) {
-                        snackbar.showSnackbar("Tip: Pair a Vision mmproj in Models and reload for image understanding.")
-                    }
                 }.onFailure { err ->
                     snackbar.showSnackbar(err.message ?: "Attachment failed.")
                 }
@@ -413,14 +408,24 @@ private fun AkhmApp(core: AkhmCore) {
                         }
                     }
                     Spacer(Modifier.height(12.dp))
-                    Text("Custom System Prompt", style = MaterialTheme.typography.labelLarge)
-                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("System Instructions", style = MaterialTheme.typography.labelLarge)
+                        if (settings.systemPrompt.isNotBlank()) {
+                            TextButton(onClick = { updateSettings(settings.copy(systemPrompt = "")) }) {
+                                Text("Clear")
+                            }
+                        }
+                    }
                     OutlinedTextField(
                         value = settings.systemPrompt,
                         onValueChange = { updateSettings(settings.copy(systemPrompt = it)) },
                         modifier = Modifier.fillMaxWidth(),
                         maxLines = 4,
-                        placeholder = { Text("System instructions...") }
+                        placeholder = { Text("Optional: leave blank for raw model behavior") }
                     )
                     Spacer(Modifier.height(14.dp))
                     HorizontalDivider()
@@ -609,7 +614,7 @@ private fun AkhmApp(core: AkhmCore) {
                         onOpenAttach = { showAttachSheet = true },
                         onSend = { sendUserMessage() },
                         onStop = { core.stopLlm(activeGenId) },
-                        onCopy = { copyToClipboard(ctx, it); scope.launch { snackbar.showSnackbar("Copied") } },
+                        onCopy = { copyToClipboard(ctx, it) },
                         onShare = { shareText(ctx, it) },
                         onEdit = { msg ->
                             inputText = msg.content
@@ -688,8 +693,8 @@ private fun AkhmApp(core: AkhmCore) {
                         stepCur = sdStepCur,
                         stepTotal = sdStepTotal,
                         onGenerate = { ckpt, vae, taesd, lora ->
-                            if (sdPrompt.isBlank()) {
-                                scope.launch { snackbar.showSnackbar("Enter a prompt first.") }
+                            if (sdGenerating || generating || llmLoading || sdPrompt.isBlank()) {
+                                Unit
                             } else {
                                 sdGenerating = true
                                 sdStepCur = 0
@@ -720,7 +725,6 @@ private fun AkhmApp(core: AkhmCore) {
                                     sdGenerating = false
                                     res.onSuccess {
                                         refreshDb()
-                                        snackbar.showSnackbar("Image generated and saved to offline gallery.")
                                     }.onFailure { err ->
                                         snackbar.showSnackbar(err.message ?: "Image generation failed.")
                                     }
@@ -744,18 +748,15 @@ private fun AkhmApp(core: AkhmCore) {
                                 "RAM: ${deviceHealth.availRamMb}/${deviceHealth.totalRamMb} MB\n" +
                                 "Vulkan: ${deviceHealth.vulkanVersionLabel}\nThermal: ${deviceHealth.thermalLabel}"
                             copyToClipboard(ctx, report)
-                            scope.launch { snackbar.showSnackbar("Diagnostics copied.") }
                         },
                         onPickLogFolder = { logFolderPicker.launch(null) },
                         onCopyLogs = {
                             val txt = AkhmLogger.readRecentLogs(ctx, 32_000)
                             copyToClipboard(ctx, txt)
-                            scope.launch { snackbar.showSnackbar("Logs copied to clipboard.") }
                         },
                         onClearLogs = {
                             AkhmLogger.clearLogs(ctx)
                             logPreview = AkhmLogger.readRecentLogs(ctx)
-                            scope.launch { snackbar.showSnackbar("Logs cleared.") }
                         }
                     )
                 }
