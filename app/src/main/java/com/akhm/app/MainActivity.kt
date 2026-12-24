@@ -242,63 +242,49 @@ private fun KhanApp(viewModel: KhanViewModel) {
                 val ggufModels = remember(state.models) { state.models.filter { it.type == "GGUF" } }
                 TopAppBar(
                     title = {
-                        Column {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(stringResource(R.string.app_name), fontWeight = FontWeight.Bold)
-                                if (state.hasVision) {
-                                    Spacer(Modifier.width(8.dp))
-                                    Surface(
-                                        color = Color(0xFF15803D),
-                                        shape = RoundedCornerShape(999.dp)
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                text = stringResource(R.string.app_name),
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Box(modifier = Modifier.weight(1f, fill = false)) {
+                                    Row(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .clickable { showModelPicker = true }
+                                            .padding(vertical = 2.dp),
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Icon(
-                                                Icons.Default.Visibility,
-                                                contentDescription = null,
-                                                tint = Color.White,
-                                                modifier = Modifier.size(12.dp)
-                                            )
-                                            Spacer(Modifier.width(4.dp))
-                                            Text(
-                                                "Vision",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = Color.White,
-                                                fontWeight = FontWeight.SemiBold
-                                            )
-                                        }
+                                        Text(
+                                            text = when {
+                                                state.llmLoading -> "Loading model..."
+                                                state.activeLlm != null -> state.activeLlm!!.name
+                                                ggufModels.isNotEmpty() -> "Select Active Model"
+                                                else -> stringResource(R.string.app_subtitle_offline)
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                        Icon(
+                                            imageVector = Icons.Default.ArrowDropDown,
+                                            contentDescription = "Select Active Model",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(16.dp)
+                                        )
                                     }
-                                }
-                            }
-                            Box {
-                                Row(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .clickable { showModelPicker = true }
-                                        .padding(vertical = 2.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = when {
-                                            state.llmLoading -> "Loading model..."
-                                            state.activeLlm != null -> state.activeLlm!!.name
-                                            ggufModels.isNotEmpty() -> "Tap to select Active Model"
-                                            else -> stringResource(R.string.app_subtitle_offline)
-                                        },
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Icon(
-                                        imageVector = Icons.Default.ArrowDropDown,
-                                        contentDescription = "Select Active Model",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
                                 DropdownMenu(
                                     expanded = showModelPicker,
                                     onDismissRequest = { showModelPicker = false }
@@ -333,6 +319,34 @@ private fun KhanApp(viewModel: KhanViewModel) {
                                         }
                                     }
                                 }
+                                }
+                                if (state.hasVision) {
+                                    Surface(
+                                        color = Color(0xFF15803D),
+                                        shape = RoundedCornerShape(6.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Icon(
+                                                Icons.Default.Visibility,
+                                                contentDescription = "Vision ready",
+                                                tint = Color.White,
+                                                modifier = Modifier.size(11.dp)
+                                            )
+                                            Spacer(Modifier.width(3.dp))
+                                            Text(
+                                                text = "VL",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = Color.White,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                softWrap = false
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     },
@@ -355,8 +369,10 @@ private fun KhanApp(viewModel: KhanViewModel) {
                                         },
                                         label = {
                                             Text(
-                                                if (state.settings.enableThinking) stringResource(R.string.thinking_on)
-                                                else stringResource(R.string.thinking_off)
+                                                text = if (state.settings.enableThinking) stringResource(R.string.thinking_on)
+                                                else stringResource(R.string.thinking_off),
+                                                maxLines = 1,
+                                                softWrap = false
                                             )
                                         },
                                         modifier = Modifier.padding(end = 4.dp)
@@ -367,7 +383,13 @@ private fun KhanApp(viewModel: KhanViewModel) {
                                         selected = true,
                                         enabled = false,
                                         onClick = {},
-                                        label = { Text(stringResource(R.string.thinking_always_on)) },
+                                        label = {
+                                            Text(
+                                                text = stringResource(R.string.thinking_always_on),
+                                                maxLines = 1,
+                                                softWrap = false
+                                            )
+                                        },
                                         modifier = Modifier.padding(end = 4.dp)
                                     )
                                 }
