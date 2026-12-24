@@ -7,22 +7,12 @@ on:
   pull_request:
     branches: [ main, master ]
   workflow_dispatch:
-    inputs:
-      build_sd:
-        description: 'Include Stable Diffusion native engine (libakhm_sd.so)'
-        required: false
-        default: 'true'
-        type: choice
-        options:
-          - 'true'
-          - 'false'
 
 permissions:
   contents: read
 
 env:
   LLAMA_COMMIT: cc69a1f76b9990880a6cd7e06e0390260d1f74ab
-  SD_COMMIT: 3972554839a853ee82f8284d35187b40afa460d6
   GRADLE_VERSION: 8.14.3
 
 jobs:
@@ -61,24 +51,6 @@ jobs:
           git remote add origin https://github.com/ggml-org/llama.cpp.git
           git fetch --depth 1 origin "${{ env.LLAMA_COMMIT }}"
           git checkout FETCH_HEAD
-
-      - name: Cache pinned stable-diffusion.cpp source
-        if: ${{ inputs.build_sd != 'false' }}
-        id: cache-sd
-        uses: actions/cache@v4
-        with:
-          path: app/src/main/cpp/stable-diffusion.cpp
-          key: sd-cpp-${{ env.SD_COMMIT }}
-
-      - name: Fetch pinned stable-diffusion.cpp
-        if: ${{ inputs.build_sd != 'false' && steps.cache-sd.outputs.cache-hit != 'true' }}
-        run: |
-          git init app/src/main/cpp/stable-diffusion.cpp
-          cd app/src/main/cpp/stable-diffusion.cpp
-          git remote add origin https://github.com/leejet/stable-diffusion.cpp.git
-          git fetch --depth 1 origin "${{ env.SD_COMMIT }}"
-          git checkout FETCH_HEAD
-          git submodule update --init --depth 1
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6.4.1
