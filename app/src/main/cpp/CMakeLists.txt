@@ -5,22 +5,31 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_C_VISIBILITY_PRESET hidden)
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 
-# --- Shared minimal flags for fast Android arm64-v8a builds ---
+# Propagate release optimization & section-GC flags to llama.cpp/ggml/mtmd
+set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -O3 -ffunction-sections -fdata-sections -DNDEBUG")
+set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -ffunction-sections -fdata-sections -fvisibility-inlines-hidden -DNDEBUG")
+
+# --- Maximum-speed ARMv8.2-A (Cortex-A76/A78: dotprod+fp16, no i8mm SIGILL) ---
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+set(GGML_CPU_ARM_ARCH "armv8.2-a+dotprod+fp16" CACHE STRING "" FORCE)
+set(GGML_CPU_KLEIDIAI ON CACHE BOOL "" FORCE)
+set(GGML_CPU_REPACK ON CACHE BOOL "" FORCE)
 set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
+set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
 set(GGML_LLAMAFILE OFF CACHE BOOL "" FORCE)
 set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
-set(GGML_CPU_KLEIDIAI ON CACHE BOOL "" FORCE)
 
-# --- 1. llama.cpp + libmtmd (Vision) isolated inside libakhm_llm.so ---
+# --- llama.cpp + libmtmd (Vision) compiled into single libakhm_llm.so ---
 set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
 set(LLAMA_OPENSSL OFF CACHE BOOL "" FORCE)
+set(LLAMA_SUBPROCESS OFF CACHE BOOL "" FORCE)
 set(MTMD_VIDEO OFF CACHE BOOL "" FORCE)
 
 add_subdirectory(llama.cpp llama_build EXCLUDE_FROM_ALL)
@@ -40,27 +49,19 @@ target_link_libraries(akhm_llm PRIVATE
     log
     android
 )
-target_compile_options(akhm_llm PRIVATE -O3 -fno-rtti -fexceptions)
-target_link_options(akhm_llm PRIVATE -Wl,--exclude-libs,ALL)
-
-# --- 2. stable-diffusion.cpp isolated inside libakhm_sd.so (upstream ggml compat) ---
-if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/stable-diffusion.cpp/CMakeLists.txt")
-    set(SD_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-    set(SD_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-    set(SD_USE_UPSTREAM_GGML ON CACHE BOOL "" FORCE)
-    set(SD_GGML_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/llama.cpp/ggml" CACHE PATH "" FORCE)
-    add_subdirectory(stable-diffusion.cpp sd_build EXCLUDE_FROM_ALL)
-
-    add_library(akhm_sd SHARED akhm_native.cpp)
-    target_compile_definitions(akhm_sd PRIVATE AKHM_BUILD_SD=1)
-    target_include_directories(akhm_sd PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/stable-diffusion.cpp/include
-    )
-    target_link_libraries(akhm_sd PRIVATE
-        stable-diffusion
-        log
-        android
-    )
-    target_compile_options(akhm_sd PRIVATE -O3 -fno-rtti -fexceptions)
-    target_link_options(akhm_sd PRIVATE -Wl,--exclude-libs,ALL)
-endif()
+target_compile_options(akhm_llm PRIVATE
+    -O3
+    -fno-rtti
+    -fexceptions
+    -ffunction-sections
+    -fdata-sections
+    -fvisibility=hidden
+    -fvisibility-inlines-hidden
+)
+target_link_options(akhm_llm PRIVATE
+    -Wl,--exclude-libs,ALL
+    -Wl,--gc-sections
+    -Wl,-z,max-page-size=16384
+    -Wl,-z,common-page-size=16384
+    $<$CONFIG:Release:-Wl,--strip-all>
+)
