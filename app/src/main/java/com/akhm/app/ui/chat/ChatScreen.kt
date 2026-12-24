@@ -328,6 +328,8 @@ private fun StreamingAssistantBubble(
                                     text = if (split.answer.isBlank()) "Thinking..." else "Thought process",
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                     color = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier.weight(1f)
                                 )
@@ -443,6 +445,8 @@ private fun MessageBubble(
                                     text = if (msg.content.isBlank()) "Thought process (max tokens reached)" else "Thought process",
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                     color = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier.weight(1f)
                                 )
