@@ -23,7 +23,7 @@ class AkhmCoreTest {
     }
 
     @Test
-    fun thinkingBlockParser_extractsClosedStreamingAndTemplateOpenedBlocks() {
+    fun thinkingBlockParser_extractsClosedStreamingTemplateOpenedAndMultiFamilyBlocks() {
         val closed = AkhmValidators.splitThinkingBlocks("<think>Step 1: check math</think>\nFinal answer: 42")
         assertEquals("Step 1: check math", closed.thinking)
         assertEquals("Final answer: 42", closed.answer)
@@ -43,6 +43,27 @@ class AkhmCoreTest {
         val noThinkLeak = AkhmValidators.splitThinkingBlocks("<no_think></think>Direct response")
         assertEquals("", noThinkLeak.thinking)
         assertEquals("Direct response", noThinkLeak.answer)
+
+        // Multi-family tags: Magistral [THINK], Gemma 4 <|channel>thought, Sky-T1 <|begin_of_thought|>
+        val magistral = AkhmValidators.splitThinkingBlocks("[THINK]Verify algebra[/THINK]x = 7")
+        assertEquals("Verify algebra", magistral.thinking)
+        assertEquals("x = 7", magistral.answer)
+
+        val gemma4 = AkhmValidators.splitThinkingBlocks("<|channel>thought\nCheck capitals<channel|>New Delhi")
+        assertEquals("Check capitals", gemma4.thinking)
+        assertEquals("New Delhi", gemma4.answer)
+
+        val skyT1 = AkhmValidators.splitThinkingBlocks("<|begin_of_thought|>Plan<|end_of_thought|>Result")
+        assertEquals("Plan", skyT1.thinking)
+        assertEquals("Result", skyT1.answer)
+
+        // Non-thinking model detailed prose MUST NOT be misclassified as thinking
+        val ordinaryDetailed = AkhmValidators.splitThinkingBlocks(
+            "Step 1: First, let us think carefully about the problem.\nStep 2: Here is the detailed answer.",
+            expectOpenThink = false
+        )
+        assertEquals("", ordinaryDetailed.thinking)
+        assertTrue(ordinaryDetailed.answer.contains("Step 1:"))
     }
 
     @Test
@@ -60,44 +81,62 @@ class AkhmCoreTest {
 
     @Test
     fun bigCoreSelection_pinsPerformanceClusterOnDimensityAndSnapdragon() {
-        // Dimensity 900: 2x 2.4 GHz + 6x 2.0 GHz
         val d900 = listOf(2000000L, 2000000L, 2000000L, 2000000L, 2000000L, 2000000L, 2400000L, 2400000L)
         assertEquals(2, AkhmValidators.selectBigCoreCount(d900))
 
-        // Snapdragon 732G: 2x 2.3 GHz + 6x 1.8 GHz
         val sd732g = listOf(1800000L, 1800000L, 1800000L, 1800000L, 1800000L, 1800000L, 2300000L, 2300000L)
         assertEquals(2, AkhmValidators.selectBigCoreCount(sd732g))
     }
 
     @Test
-    fun adaptiveBudget_scalesThreadsByThermalAndContextByRamHeadroom() {
-        // Cool phone with plenty of RAM -> full big cores + full prefill + full requested context
+    fun adaptiveBudget_scalesThreadsByThermalHeadroomAndKvByRam() {
+        // Cool phone with plenty of RAM at 4K ctx -> full big cores, F16 KV (faster on ARM CPU)
         val cool = AkhmValidators.computeAdaptiveBudget(
             bigCores = 2,
             totalCores = 8,
             thermalStatus = 0,
             availRamMb = 3200L,
             lowMemThresholdMb = 300L,
-            requestedCtx = 4096
+            requestedCtx = 4096,
+            requestedKvQ8 = false,
+            thermalHeadroom = 0.50f
         )
         assertEquals(2, cool.genThreads)
         assertEquals(8, cool.batchThreads)
         assertEquals(4096, cool.safeCtx)
+        assertFalse(cool.useKvQ8)
 
-        // Moderate thermal + tight RAM headroom (500 MB above threshold) -> stepped threads + 2048 ctx cap
+        // OEM reports thermalStatus=0 (silent NONE bug) but headroom=0.96 -> elevated to moderate throttling
+        val headroomWarm = AkhmValidators.computeAdaptiveBudget(
+            bigCores = 2,
+            totalCores = 8,
+            thermalStatus = 0,
+            availRamMb = 3200L,
+            lowMemThresholdMb = 300L,
+            requestedCtx = 8192,
+            requestedKvQ8 = false,
+            thermalHeadroom = 0.96f
+        )
+        assertEquals(2, headroomWarm.genThreads)
+        assertEquals(4, headroomWarm.batchThreads)
+        assertTrue(headroomWarm.useKvQ8) // >4K ctx auto-enables Q8_0 KV
+
+        // Moderate thermal + tight RAM headroom (500 MB above threshold) -> stepped threads + 2048 ctx cap + Q8_0 KV
         val warm = AkhmValidators.computeAdaptiveBudget(
             bigCores = 2,
             totalCores = 8,
             thermalStatus = 2,
             availRamMb = 800L,
             lowMemThresholdMb = 300L,
-            requestedCtx = 4096
+            requestedCtx = 4096,
+            requestedKvQ8 = false
         )
         assertEquals(2, warm.genThreads)
         assertEquals(4, warm.batchThreads)
         assertEquals(2048, warm.safeCtx)
+        assertTrue(warm.useKvQ8)
 
-        // Critical thermal + critically low RAM headroom (200 MB above threshold) -> 1 gen thread + 1024 ctx cap
+        // Critical thermal + critically low RAM headroom -> 1 gen thread + 1024 ctx cap + Q8_0 KV
         val critical = AkhmValidators.computeAdaptiveBudget(
             bigCores = 2,
             totalCores = 8,
@@ -109,6 +148,7 @@ class AkhmCoreTest {
         assertEquals(1, critical.genThreads)
         assertEquals(2, critical.batchThreads)
         assertEquals(1024, critical.safeCtx)
+        assertTrue(critical.useKvQ8)
     }
 
     @Test
