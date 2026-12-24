@@ -61,6 +61,7 @@ target_compile_options(akhm_llm PRIVATE
 target_link_options(akhm_llm PRIVATE
     -Wl,--exclude-libs,ALL
     -Wl,--gc-sections
+    -Wl,--icf=safe
     -Wl,-z,max-page-size=16384
     -Wl,-z,common-page-size=16384
 )
