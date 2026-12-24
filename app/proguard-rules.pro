@@ -2,7 +2,7 @@
 -keep class com.akhm.app.AkhmNative { *; }
 -keep interface com.akhm.app.TokenCallback { *; }
 -keepclasseswithmembernames class * {
-    native &lt;methods&gt;;
+    native <methods>;
 }
 
 # PdfBox-Android reflection-safe keep rules
