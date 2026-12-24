@@ -2,6 +2,7 @@ package com.akhm.app.ui.device
 
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -27,10 +28,13 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.akhm.app.AkhmNative
 import com.akhm.app.R
@@ -91,8 +95,8 @@ fun DeviceInfoTab(
             }
         }
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = onRefresh, modifier = Modifier.weight(1f)) { Text("Refresh") }
-            OutlinedButton(onClick = onCopyDiag, modifier = Modifier.weight(1f)) { Text("Copy Report") }
+            Button(onClick = onRefresh, modifier = Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)) { Text("Refresh", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
+            OutlinedButton(onClick = onCopyDiag, modifier = Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)) { Text("Copy Report", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
         }
 
         HorizontalDivider()
@@ -115,13 +119,13 @@ fun DeviceInfoTab(
                         Button(onClick = onStopBenchmark, modifier = Modifier.weight(1f)) {
                             Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Stop Benchmark")
+                            Text("Stop", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                         }
                     } else {
                         Button(onClick = onRunBenchmark, enabled = hasActiveModel, modifier = Modifier.weight(1f)) {
                             Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text(if (hasActiveModel) "Run Benchmark" else "Load a Model First")
+                            Text(if (hasActiveModel) "Run Benchmark" else "Load Model", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                         }
                     }
                     OutlinedButton(
@@ -131,7 +135,7 @@ fun DeviceInfoTab(
                     ) {
                         Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Copy JSON")
+                        Text("Copy JSON", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -145,10 +149,10 @@ fun DeviceInfoTab(
                     Button(onClick = onCopyLogs, modifier = Modifier.weight(1f)) {
                         Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text(stringResource(R.string.action_copy_logs))
+                        Text(stringResource(R.string.action_copy_logs), maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
                     OutlinedButton(onClick = onClearLogs, modifier = Modifier.weight(1f)) {
-                        Text("Clear Logs")
+                        Text("Clear Logs", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
                 }
                 Surface(
@@ -170,8 +174,23 @@ fun DeviceInfoTab(
 
 @Composable
 private fun DiagRow(label: String, value: String) {
-    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(value, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.Top
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.weight(0.44f).padding(end = 8.dp)
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = FontWeight.SemiBold,
+            textAlign = TextAlign.End,
+            modifier = Modifier.weight(0.56f)
+        )
     }
 }
