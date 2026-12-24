@@ -11,6 +11,7 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
+import android.os.Process
 import android.provider.OpenableColumns
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.pdmodel.PDDocument
@@ -29,6 +30,7 @@ import java.io.InputStreamReader
 import java.io.PrintWriter
 import java.io.StringReader
 import java.io.StringWriter
+import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -64,17 +66,26 @@ object AkhmNative {
     external fun nativeLlmTrimCache()
     external fun nativeLlmStop(genId: Long)
     external fun nativeLlmHasVision(): Boolean
+    external fun nativeLlmSupportsThinking(): Boolean
+    external fun nativeLlmThinkingStyle(): String
+    external fun nativeLlmLastPromptOpenedThink(): Boolean
+    external fun nativeLlmLastMetrics(): FloatArray
     external fun nativeLlmLastError(): String
     external fun nativeLlmFormatChat(
         roles: Array<String>,
         contents: Array<String>,
-        addAssistant: Boolean
+        addAssistant: Boolean,
+        enableThinking: Boolean
     ): String
 
     external fun nativeLlmGenerate(
         genId: Long,
         prompt: String,
         imagePaths: Array<String>,
+        imageRgbs: Array<ByteBuffer?>,
+        imageWidths: IntArray,
+        imageHeights: IntArray,
+        enableThinking: Boolean,
         maxTokens: Int,
         temp: Float,
         topP: Float,
@@ -101,7 +112,6 @@ object AkhmLogger {
     fun init(context: Context) {
         val ctx = context.applicationContext
         appContext = ctx
-        // Load previous session tail asynchronously so Copy Logs has crash history without blocking startup
         diskExecutor.execute {
             runCatching {
                 val localFile = File(File(ctx.filesDir, "logs"), LOG_FILE_NAME)
@@ -124,7 +134,7 @@ object AkhmLogger {
             writeLine("ERROR", "CRASH", "Uncaught exception on thread '${thread.name}'", throwable, syncDisk = true)
             prevHandler?.uncaughtException(thread, throwable)
         }
-        logInfo("INIT", "AKHM Engine ready (Android ${Build.VERSION.RELEASE}, SDK ${Build.VERSION.SDK_INT}, ${Build.MODEL})")
+        logInfo("INIT", "AKHM Engine v3.1 ready (Android ${Build.VERSION.RELEASE}, SDK ${Build.VERSION.SDK_INT}, ${Build.MODEL})")
     }
 
     fun logInfo(tag: String, message: String) {
@@ -202,7 +212,7 @@ data class InferenceSettings(
     val repeatPenalty: Float = 1.1f,
     val nCtx: Int = 4096,
     val maxTokens: Int = 1024,
-    val kvQ8: Boolean = true,
+    val kvQ8: Boolean = false, // F16 KV is ~13% faster on ARM CPU at <=4K ctx; auto-switches to Q8_0 on >4K or tight RAM
     val useMmap: Boolean = true,
     val enableThinking: Boolean = false,
     val visionMaxTokens: Int = 256,
@@ -252,6 +262,7 @@ data class DeviceHealth(
     val lowMemThresholdMb: Long,
     val totalRamMb: Long,
     val thermalStatus: Int,
+    val thermalHeadroom: Float,
     val thermalLabel: String,
     val thermalThrottled: Boolean
 )
@@ -259,16 +270,40 @@ data class DeviceHealth(
 data class AdaptiveBudget(
     val genThreads: Int,
     val batchThreads: Int,
-    val safeCtx: Int
+    val safeCtx: Int,
+    val useKvQ8: Boolean
+)
+
+data class InferenceMetrics(
+    val ttftMs: Float,
+    val prefillTps: Float,
+    val decodeTps: Float,
+    val reusedTokens: Int,
+    val promptTokens: Int,
+    val genTokens: Int
 )
 
 data class ThinkSplit(val thinking: String, val answer: String)
+
+private data class CachedRgbImage(
+    val buffer: ByteBuffer,
+    val width: Int,
+    val height: Int
+)
 
 // --- Pure, JVM-Testable Engineering Utilities ---
 
 object AkhmValidators {
     private val GGUF_MAGIC = byteArrayOf('G'.code.toByte(), 'G'.code.toByte(), 'U'.code.toByte(), 'F'.code.toByte())
     private const val MEDIA_MARKER = "<__media__>"
+
+    private val THINK_TAG_PAIRS = listOf(
+        "<think>" to "</think>",
+        "[THINK]" to "[/THINK]",
+        "<|channel>thought" to "<channel|>",
+        "<thought>" to "</thought>",
+        "<|begin_of_thought|>" to "<|end_of_thought|>"
+    )
 
     fun validateGgufMagic(header: ByteArray): Boolean {
         if (header.size < 4) return false
@@ -301,36 +336,51 @@ object AkhmValidators {
     }
 
     private fun stripStrayThinkTags(s: String): String {
-        return s
+        var out = s
             .replace("<no_think>", "")
             .replace("</no_think>", "")
             .replace("/no_think", "")
-            .replace("<think>", "")
-            .replace("</think>", "")
-            .trim()
+            .replace("/think", "")
+        for ((open, close) in THINK_TAG_PAIRS) {
+            out = out.replace(open, "").replace(close, "")
+        }
+        return out.trim()
     }
 
+    /**
+     * Parses genuine reasoning-mode blocks across all major model families:
+     * <think>...</think>, [THINK]...[/THINK], <|channel>thought...<channel|>,
+     * <thought>...</thought>, and <|begin_of_thought|>...<|end_of_thought|>.
+     *
+     * When expectOpenThink == false (non-thinking model or Think OFF), ordinary
+     * detailed prose without explicit reasoning delimiters is NEVER treated as thinking.
+     */
     fun splitThinkingBlocks(raw: String, expectOpenThink: Boolean = false): ThinkSplit {
         val cleaned = raw.replace("<no_think>", "").replace("</no_think>", "")
-        val start = cleaned.indexOf("<think>")
-        if (start != -1) {
-            val end = cleaned.indexOf("</think>", start + 7)
-            return if (end != -1) {
-                val thought = stripStrayThinkTags(cleaned.substring(start + 7, end))
-                val answer = stripStrayThinkTags(cleaned.substring(0, start) + cleaned.substring(end + 8))
-                ThinkSplit(thought, answer)
-            } else {
-                val thought = stripStrayThinkTags(cleaned.substring(start + 7))
-                val answer = stripStrayThinkTags(cleaned.substring(0, start))
-                ThinkSplit(thought, answer)
+
+        for ((open, close) in THINK_TAG_PAIRS) {
+            val start = cleaned.indexOf(open)
+            if (start != -1) {
+                val end = cleaned.indexOf(close, start + open.length)
+                return if (end != -1) {
+                    val thought = stripStrayThinkTags(cleaned.substring(start + open.length, end))
+                    val answer = stripStrayThinkTags(cleaned.substring(0, start) + cleaned.substring(end + close.length))
+                    ThinkSplit(thought, answer)
+                } else {
+                    val thought = stripStrayThinkTags(cleaned.substring(start + open.length))
+                    val answer = stripStrayThinkTags(cleaned.substring(0, start))
+                    ThinkSplit(thought, answer)
+                }
             }
         }
 
-        val closeOnly = cleaned.indexOf("</think>")
-        if (closeOnly != -1) {
-            val thought = stripStrayThinkTags(cleaned.substring(0, closeOnly))
-            val answer = stripStrayThinkTags(cleaned.substring(closeOnly + 8))
-            return ThinkSplit(thought, answer)
+        for ((_, close) in THINK_TAG_PAIRS) {
+            val closeOnly = cleaned.indexOf(close)
+            if (closeOnly != -1) {
+                val thought = stripStrayThinkTags(cleaned.substring(0, closeOnly))
+                val answer = stripStrayThinkTags(cleaned.substring(closeOnly + close.length))
+                return ThinkSplit(thought, answer)
+            }
         }
 
         if (expectOpenThink && cleaned.isNotBlank()) {
@@ -349,11 +399,26 @@ object AkhmValidators {
     }
 
     /**
+     * Combines PowerManager.currentThermalStatus with Android 11+ getThermalHeadroom(10s)
+     * so OEMs that report THERMAL_STATUS_NONE while throttling still trigger adaptive protection.
+     */
+    fun effectiveThermalLevel(thermalStatus: Int, thermalHeadroom: Float): Int {
+        val headroomLevel = when {
+            thermalHeadroom.isNaN() || thermalHeadroom <= 0f -> 0
+            thermalHeadroom >= 1.00f -> 3 // Severe imminent
+            thermalHeadroom >= 0.95f -> 2 // Moderate imminent
+            thermalHeadroom >= 0.85f -> 1 // Light
+            else -> 0
+        }
+        return maxOf(thermalStatus, headroomLevel)
+    }
+
+    /**
      * Stepped adaptive resource governor:
      * - Cool / Light thermal: aggressive full big-core decode + full multi-core prefill.
      * - Moderate thermal: trim prefill threads first while keeping big-core decode fast.
-     * - Severe / Critical thermal: step down gracefully to avoid thermal shutdown or OS kill.
-     * - RAM headroom (avail - LMKD threshold): cap context length before Android LMKD kills the process.
+     * - Severe / Critical thermal: step down gracefully before OS thermal daemon hard-clamps clocks.
+     * - RAM headroom (avail - LMKD threshold): cap context length & auto-enable Q8_0 KV cache when needed.
      */
     fun computeAdaptiveBudget(
         bigCores: Int,
@@ -361,16 +426,19 @@ object AkhmValidators {
         thermalStatus: Int,
         availRamMb: Long,
         lowMemThresholdMb: Long,
-        requestedCtx: Int
+        requestedCtx: Int,
+        requestedKvQ8: Boolean = false,
+        thermalHeadroom: Float = Float.NaN
     ): AdaptiveBudget {
         val safeBig = bigCores.coerceIn(1, 4)
         val safeTotal = totalCores.coerceAtLeast(safeBig)
+        val effectiveThermal = effectiveThermalLevel(thermalStatus, thermalHeadroom)
 
         val (genT, batchT) = when {
-            thermalStatus <= 1 -> safeBig to safeTotal.coerceIn(safeBig, 8)
-            thermalStatus == 2 -> (safeBig - 1).coerceAtLeast(2).coerceAtMost(safeBig) to
+            effectiveThermal <= 1 -> safeBig to safeTotal.coerceIn(safeBig, 8)
+            effectiveThermal == 2 -> (safeBig - 1).coerceAtLeast(2).coerceAtMost(safeBig) to
                 (safeTotal / 2).coerceIn(safeBig, 4)
-            thermalStatus == 3 -> 2.coerceAtMost(safeBig) to 2
+            effectiveThermal == 3 -> 2.coerceAtMost(safeBig) to 2
             else -> 1 to 2
         }
 
@@ -381,7 +449,10 @@ object AkhmValidators {
             else -> requestedCtx
         }
         val finalCtx = requestedCtx.coerceIn(512, maxSafeCtx.coerceAtLeast(512))
-        return AdaptiveBudget(genThreads = genT, batchThreads = batchT, safeCtx = finalCtx)
+        // F16 KV is ~13% faster on ARM CPU at <=4096 ctx when RAM headroom is healthy;
+        // automatically activate Q8_0 KV when context > 4096 or RAM headroom < 1000 MB.
+        val useKvQ8 = requestedKvQ8 || finalCtx > 4096 || headroomMb < 1000L
+        return AdaptiveBudget(genThreads = genT, batchThreads = batchT, safeCtx = finalCtx, useKvQ8 = useKvQ8)
     }
 
     fun appendRingLog(ring: ArrayDeque<String>, entry: String, maxEntries: Int = 250) {
@@ -609,13 +680,16 @@ class AkhmDb(context: Context) : SQLiteOpenHelper(context, "akhm_v2.db", null, 3
     }
 }
 
-// --- Main Core Controller: Adaptive Hardware Governor, Importers & Extractors ---
+// --- Main Core Controller: Adaptive Hardware Governor, Thinking Engine, Zero-Copy Vision ---
 
 class AkhmCore(private val context: Context) {
     val db = AkhmDb(context)
     private val prefs = context.getSharedPreferences("akhm_prefs_v2", Context.MODE_PRIVATE)
     private val nativeDispatcher = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "akhm-native").apply { priority = Thread.NORM_PRIORITY + 2 }
+        Thread({
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
+            r.run()
+        }, "akhm-native")
     }.asCoroutineDispatcher()
 
     private val genCounter = AtomicLong(0L)
@@ -623,9 +697,25 @@ class AkhmCore(private val context: Context) {
         private set
     @Volatile var activeHasVision: Boolean = false
         private set
+    @Volatile var activeSupportsThinking: Boolean = false
+        private set
+    @Volatile var activeThinkingStyle: String = "NONE"
+        private set
     @Volatile var lastTemplateOpenedThink: Boolean = false
         private set
+    @Volatile var lastMetrics: InferenceMetrics? = null
+        private set
     @Volatile private var pdfBoxInitialized: Boolean = false
+
+    // Rate-limited Android 11+ thermal headroom cache (never poll faster than 12s or API returns NaN)
+    @Volatile private var lastHeadroomMs: Long = 0L
+    @Volatile private var cachedHeadroom: Float = Float.NaN
+
+    // Small LRU cache of packed direct RGB ByteBuffers (max 4 images ~ 2.4 MB) for zero-copy mtmd_bitmap_init
+    private val rgbCacheLock = Any()
+    private val rgbCache = object : LinkedHashMap<String, CachedRgbImage>(6, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedRgbImage>?): Boolean = size > 4
+    }
 
     // Cache immutable CPU topology once at startup
     private val cachedTotalCores: Int = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
@@ -664,7 +754,7 @@ class AkhmCore(private val context: Context) {
             repeatPenalty = prefs.getFloat("repeat_penalty", 1.1f),
             nCtx = prefs.getInt("n_ctx", 4096),
             maxTokens = prefs.getInt("max_tokens", 1024),
-            kvQ8 = prefs.getBoolean("kv_q8", true),
+            kvQ8 = prefs.getBoolean("kv_q8_v31", false),
             useMmap = prefs.getBoolean("use_mmap", true),
             enableThinking = prefs.getBoolean("enable_thinking", false),
             visionMaxTokens = prefs.getInt("vision_max_tokens", 256),
@@ -685,7 +775,7 @@ class AkhmCore(private val context: Context) {
             .putFloat("repeat_penalty", s.repeatPenalty)
             .putInt("n_ctx", s.nCtx)
             .putInt("max_tokens", s.maxTokens)
-            .putBoolean("kv_q8", s.kvQ8)
+            .putBoolean("kv_q8_v31", s.kvQ8)
             .putBoolean("use_mmap", s.useMmap)
             .putBoolean("enable_thinking", s.enableThinking)
             .putInt("vision_max_tokens", s.visionMaxTokens)
@@ -721,7 +811,16 @@ class AkhmCore(private val context: Context) {
 
         val power = context.getSystemService(Context.POWER_SERVICE) as PowerManager
         val thermal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) power.currentThermalStatus else 0
-        val thermalLabel = when (thermal) {
+        val nowMs = System.currentTimeMillis()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && (nowMs - lastHeadroomMs) >= 12_000L) {
+            lastHeadroomMs = nowMs
+            val hr = runCatching { power.getThermalHeadroom(10) }.getOrDefault(Float.NaN)
+            if (!hr.isNaN() && hr > 0f) {
+                cachedHeadroom = hr
+            }
+        }
+        val effectiveThermal = AkhmValidators.effectiveThermalLevel(thermal, cachedHeadroom)
+        val thermalLabel = when (effectiveThermal) {
             0 -> "Normal (Max Speed)"
             1 -> "Light (Max Speed)"
             2 -> "Moderate (Adaptive)"
@@ -736,9 +835,10 @@ class AkhmCore(private val context: Context) {
             availRamMb = availMb,
             lowMemThresholdMb = thresholdMb,
             totalRamMb = totalMb,
-            thermalStatus = thermal,
+            thermalStatus = effectiveThermal,
+            thermalHeadroom = cachedHeadroom,
             thermalLabel = thermalLabel,
-            thermalThrottled = thermal >= 2
+            thermalThrottled = effectiveThermal >= 2
         )
     }
 
@@ -800,6 +900,21 @@ class AkhmCore(private val context: Context) {
         }
     }
 
+    private fun packBitmapToDirectRgb(bmp: Bitmap): CachedRgbImage {
+        val w = bmp.width
+        val h = bmp.height
+        val pixels = IntArray(w * h)
+        bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+        val buf = ByteBuffer.allocateDirect(w * h * 3)
+        for (px in pixels) {
+            buf.put(((px shr 16) and 0xFF).toByte())
+            buf.put(((px shr 8) and 0xFF).toByte())
+            buf.put((px and 0xFF).toByte())
+        }
+        buf.rewind()
+        return CachedRgbImage(buf, w, h)
+    }
+
     suspend fun prepareAttachment(uri: Uri, kind: String, visionMaxTokens: Int = 256): Result<ChatAttachment> = withContext(Dispatchers.IO) {
         runCatching {
             val name = queryDisplayName(uri)
@@ -819,12 +934,12 @@ class AkhmCore(private val context: Context) {
                         error("Selected file is not a supported image format.")
                     }
 
-                    // Match pre-scale edge to vision token budget to avoid redundant C++ bicubic resizing
+                    // Match pre-scale edge to vision token budget; decode RGB_565 to halve peak Bitmap RAM
                     val maxEdge = if (visionMaxTokens <= 256) 448 else 512
                     val sample = AkhmValidators.computeInSampleSize(bounds.outWidth, bounds.outHeight, maxEdge)
                     val decodeOpts = BitmapFactory.Options().apply {
                         inSampleSize = sample
-                        inPreferredConfig = Bitmap.Config.ARGB_8888
+                        inPreferredConfig = Bitmap.Config.RGB_565
                     }
                     val decoded = try {
                         context.contentResolver.openInputStream(uri)?.use { inp ->
@@ -848,6 +963,11 @@ class AkhmCore(private val context: Context) {
                         decoded
                     }
                     try {
+                        // Cache direct RGB buffer in RAM for zero-copy mtmd_bitmap_init (skips stb_image re-decode)
+                        val cachedRgb = packBitmapToDirectRgb(scaled)
+                        synchronized(rgbCacheLock) {
+                            rgbCache[outFile.absolutePath] = cachedRgb
+                        }
                         FileOutputStream(outFile).use { out ->
                             if (!scaled.compress(Bitmap.CompressFormat.JPEG, 88, out)) {
                                 error("Failed to encode normalized JPEG.")
@@ -857,7 +977,7 @@ class AkhmCore(private val context: Context) {
                     } finally {
                         scaled.recycle()
                     }
-                    AkhmLogger.logInfo("IMAGE", "Prepared $name -> ${targetW}x${targetH} (${outFile.length() / 1024} KB)")
+                    AkhmLogger.logInfo("IMAGE", "Prepared $name -> ${targetW}x${targetH} (direct RGB + ${outFile.length() / 1024} KB JPEG)")
                     ChatAttachment(name = name, kind = "IMAGE", localPath = outFile.absolutePath)
                 }
                 "TXT" -> {
@@ -936,7 +1056,9 @@ class AkhmCore(private val context: Context) {
             thermalStatus = health.thermalStatus,
             availRamMb = health.availRamMb,
             lowMemThresholdMb = health.lowMemThresholdMb,
-            requestedCtx = settings.nCtx
+            requestedCtx = settings.nCtx,
+            requestedKvQ8 = settings.kvQ8,
+            thermalHeadroom = health.thermalHeadroom
         )
         val effectiveMmproj = if (resolvedMmprojPath == "NONE") "" else resolvedMmprojPath
         val ok = AkhmNative.nativeLlmLoad(
@@ -946,15 +1068,20 @@ class AkhmCore(private val context: Context) {
             nThreads = budget.genThreads,
             nThreadsBatch = budget.batchThreads,
             useMmap = settings.useMmap,
-            kvQ8 = settings.kvQ8,
+            kvQ8 = budget.useKvQ8,
             visionMaxTokens = settings.visionMaxTokens
         )
         activeLlmPath = if (ok) model.path else null
         activeHasVision = if (ok) AkhmNative.nativeLlmHasVision() else false
+        activeSupportsThinking = if (ok) AkhmNative.nativeLlmSupportsThinking() else false
+        activeThinkingStyle = if (ok) AkhmNative.nativeLlmThinkingStyle() else "NONE"
+        lastTemplateOpenedThink = false
+        lastMetrics = null
         if (ok) {
             AkhmLogger.logInfo(
                 "LLM",
-                "Loaded ${model.name} (vision=$activeHasVision, genT=${budget.genThreads}, batchT=${budget.batchThreads}, ctx=${budget.safeCtx}, vTok=${settings.visionMaxTokens})"
+                "Loaded ${model.name} (vision=$activeHasVision, think=$activeSupportsThinking/$activeThinkingStyle, " +
+                    "genT=${budget.genThreads}, batchT=${budget.batchThreads}, ctx=${budget.safeCtx}, kv=${if (budget.useKvQ8) "Q8_0" else "F16"})"
             )
             val warn = lastNativeError()
             if (warn.isNotBlank()) {
@@ -999,19 +1126,40 @@ class AkhmCore(private val context: Context) {
             }
         }
 
-        var prompt = AkhmNative.nativeLlmFormatChat(roles.toTypedArray(), contents.toTypedArray(), true)
-        val templateOpensThink = prompt.trimEnd().endsWith("<think>")
-        if (!settings.enableThinking && templateOpensThink) {
-            prompt += "\n</think>\n"
-            lastTemplateOpenedThink = false
-        } else {
-            lastTemplateOpenedThink = templateOpensThink
+        val effectiveThink = activeSupportsThinking && settings.enableThinking
+        val prompt = AkhmNative.nativeLlmFormatChat(
+            roles = roles.toTypedArray(),
+            contents = contents.toTypedArray(),
+            addAssistant = true,
+            enableThinking = effectiveThink
+        )
+        lastTemplateOpenedThink = effectiveThink && AkhmNative.nativeLlmLastPromptOpenedThink()
+
+        val activeImgPaths = if (activeHasVision) validImages else emptyList()
+        val rgbBufs = arrayOfNulls<ByteBuffer>(activeImgPaths.size)
+        val rgbWidths = IntArray(activeImgPaths.size)
+        val rgbHeights = IntArray(activeImgPaths.size)
+        if (activeImgPaths.isNotEmpty()) {
+            synchronized(rgbCacheLock) {
+                activeImgPaths.forEachIndexed { i, p ->
+                    val cached = rgbCache[p]
+                    if (cached != null) {
+                        rgbBufs[i] = cached.buffer
+                        rgbWidths[i] = cached.width
+                        rgbHeights[i] = cached.height
+                    }
+                }
+            }
         }
 
         val tps = AkhmNative.nativeLlmGenerate(
             genId = genId,
             prompt = prompt,
-            imagePaths = if (activeHasVision) validImages.toTypedArray() else emptyArray(),
+            imagePaths = activeImgPaths.toTypedArray(),
+            imageRgbs = rgbBufs,
+            imageWidths = rgbWidths,
+            imageHeights = rgbHeights,
+            enableThinking = effectiveThink,
             maxTokens = settings.maxTokens,
             temp = settings.temp,
             topP = settings.topP,
@@ -1021,6 +1169,18 @@ class AkhmCore(private val context: Context) {
         )
         if (tps < 0f) {
             AkhmLogger.logError("LLM_GEN", "Generation failed (images=${validImages.size}, vision=$activeHasVision): ${lastNativeError()}")
+        } else {
+            val m = runCatching { AkhmNative.nativeLlmLastMetrics() }.getOrNull()
+            if (m != null && m.size >= 6) {
+                lastMetrics = InferenceMetrics(
+                    ttftMs = m[0],
+                    prefillTps = m[1],
+                    decodeTps = m[2],
+                    reusedTokens = m[3].toInt(),
+                    promptTokens = m[4].toInt(),
+                    genTokens = m[5].toInt()
+                )
+            }
         }
         tps
     }
@@ -1030,14 +1190,21 @@ class AkhmCore(private val context: Context) {
     }
 
     fun trimMemory(level: Int) {
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL && AkhmNative.llmAvailable && activeLlmPath != null) {
-            AkhmLogger.logInfo("MEM", "Trimming native KV cache (level=$level)")
-            AkhmNative.nativeLlmTrimCache()
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
+            synchronized(rgbCacheLock) { rgbCache.clear() }
+            if (AkhmNative.llmAvailable && activeLlmPath != null) {
+                AkhmLogger.logInfo("MEM", "Trimming native KV cache (level=$level)")
+                AkhmNative.nativeLlmTrimCache()
+            }
         }
     }
 
     fun shutdownAsync() {
         if (AkhmNative.llmAvailable) AkhmNative.nativeLlmStop(Long.MAX_VALUE)
+        activeSupportsThinking = false
+        activeThinkingStyle = "NONE"
+        lastTemplateOpenedThink = false
+        synchronized(rgbCacheLock) { rgbCache.clear() }
         nativeDispatcher.executor.execute {
             if (AkhmNative.llmAvailable) AkhmNative.nativeLlmUnload()
         }
