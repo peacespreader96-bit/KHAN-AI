@@ -194,8 +194,17 @@ Java_com_akhm_app_AkhmNative_nativeLlmLoad(
         mtmd_context_params mp = mtmd_context_params_default();
         mp.use_gpu = (n_gpu_layers > 0);
         mp.n_threads = batch_threads;
+        mp.flash_attn_type = cparams.flash_attn_type;
         mp.print_timings = false;
         mp.warmup = false;
+        {
+            const int n_ubatch = static_cast<int>(llama_n_ubatch(ctx));
+            auto mem = mtmd_get_memory_usage(mmproj_path.c_str(), mp);
+            if (mem.use_non_causal && mem.image_max_tokens > n_ubatch) {
+                mp.image_max_tokens = n_ubatch;
+                mp.image_min_tokens = std::min(mp.image_min_tokens, n_ubatch);
+            }
+        }
         mctx = mtmd_init_from_file(mmproj_path.c_str(), model, mp);
         if (!mctx) {
             g_llm.last_error = "Vision mmproj failed to initialize (incompatible with this GGUF).";
@@ -346,8 +355,9 @@ Java_com_akhm_app_AkhmNative_nativeLlmGenerate(
     llama_pos n_past = 0;
     std::vector<llama_token> prompt_tokens;
 
+    const bool used_vision = (!image_paths.empty() && g_llm.mtmd);
     // --- Vision multimodal prefill path via libmtmd ---
-    if (!image_paths.empty() && g_llm.mtmd) {
+    if (used_vision) {
         llama_memory_clear(llama_get_memory(g_llm.ctx), true);
         g_llm.cached_tokens.clear();
 
@@ -394,6 +404,7 @@ Java_com_akhm_app_AkhmNative_nativeLlmGenerate(
 
         mtmd_input_text inp{};
         inp.text = prompt.c_str();
+        inp.text_len = prompt.size();
         inp.add_special = true;
         inp.parse_special = true;
 
@@ -578,10 +589,18 @@ Java_com_akhm_app_AkhmNative_nativeLlmGenerate(
 
         llama_batch next_batch = llama_batch_get_one(&tok, 1);
         if (llama_decode(g_llm.ctx, next_batch) != 0) {
-            LOGE("llama_decode step failed at step %d", step);
+            g_llm.last_error = "llama_decode failed at step " + std::to_string(step);
+            LOGE("%s", g_llm.last_error.c_str());
+            if (generated == 0) {
+                flush_jni();
+                llama_sampler_free(smpl);
+                return -1.0f;
+            }
             break;
         }
-        g_llm.cached_tokens.push_back(tok);
+        if (!used_vision) {
+            g_llm.cached_tokens.push_back(tok);
+        }
         ++generated;
     }
 
@@ -612,31 +631,74 @@ namespace {
 struct SdState {
     std::mutex mtx;
     sd_ctx_t* ctx = nullptr;
+    std::atomic<sd_ctx_t*> cancel_ctx{nullptr};
     std::string loaded_model;
+    std::string last_error;
 };
 
 SdState g_sd;
+std::once_flag g_sd_log_once;
+
+void sd_log_trampoline(enum sd_log_level_t level, const char* text, void* /*data*/) {
+    if (!text) return;
+    int prio = ANDROID_LOG_DEBUG;
+    if (level == SD_LOG_INFO) prio = ANDROID_LOG_INFO;
+    else if (level == SD_LOG_WARN) prio = ANDROID_LOG_WARN;
+    else if (level == SD_LOG_ERROR) prio = ANDROID_LOG_ERROR;
+    __android_log_print(prio, "AKHM_SD", "%s", text);
+}
 
 struct SdProgressBridge {
-    JNIEnv* env;
-    jobject callback;
-    jmethodID on_progress;
+    JavaVM* vm = nullptr;
+    jobject callback_global = nullptr;
+    jmethodID on_progress = nullptr;
 };
 
 void sd_progress_trampoline(const sd_generation_progress_t* p, void* userdata) {
     if (!p || !userdata) return;
     auto* b = static_cast<SdProgressBridge*>(userdata);
-    if (!b->env || !b->callback || !b->on_progress) return;
+    if (!b->vm || !b->callback_global || !b->on_progress) return;
+
+    JNIEnv* env = nullptr;
+    bool attached = false;
+    jint res = b->vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
+    if (res == JNI_EDETACHED) {
+        if (b->vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) return;
+        attached = true;
+    } else if (res != JNI_OK || !env) {
+        return;
+    }
+
     int step = static_cast<int>(p->completed);
     int total = static_cast<int>(p->total);
-    b->env->CallVoidMethod(b->callback, b->on_progress, step, total);
-    if (b->env->ExceptionCheck()) {
-        b->env->ExceptionClear();
+    env->CallVoidMethod(b->callback_global, b->on_progress, step, total);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+    }
+    if (attached) {
+        b->vm->DetachCurrentThread();
     }
 }
 
+struct ScopedProgressGuard {
+    sd_ctx_t* ctx = nullptr;
+    JNIEnv* env = nullptr;
+    SdProgressBridge* bridge = nullptr;
+    ~ScopedProgressGuard() {
+        if (ctx) {
+            sd_ctx_set_progress_callback(ctx, nullptr, nullptr, nullptr);
+        }
+        if (env && bridge && bridge->callback_global) {
+            env->DeleteGlobalRef(bridge->callback_global);
+            bridge->callback_global = nullptr;
+        }
+    }
+};
+
 void sd_free_locked() {
+    g_sd.cancel_ctx.store(nullptr, std::memory_order_release);
     if (g_sd.ctx) {
+        sd_ctx_set_progress_callback(g_sd.ctx, nullptr, nullptr, nullptr);
         sd_ctx_free(g_sd.ctx);
         g_sd.ctx = nullptr;
     }
@@ -656,20 +718,38 @@ Java_com_akhm_app_AkhmNative_nativeSdLoad(
     jint n_threads,
     jboolean run_once
 ) {
+    std::call_once(g_sd_log_once, []() {
+        sd_set_log_callback(sd_log_trampoline, nullptr, false);
+    });
+
     std::lock_guard<std::mutex> lock(g_sd.mtx);
     sd_free_locked();
+    g_sd.last_error.clear();
 
     const std::string model_path = jstr_to_std(env, jmodel_path);
     const std::string vae_path = jstr_to_std(env, jvae_path);
     const std::string taesd_path = jstr_to_std(env, jtaesd_path);
-    if (model_path.empty()) return JNI_FALSE;
+    if (model_path.empty()) {
+        g_sd.last_error = "Empty SD model path.";
+        return JNI_FALSE;
+    }
 
     sd_ctx_opt_t* opt = sd_ctx_opt_create();
-    if (!opt) return JNI_FALSE;
+    if (!opt) {
+        g_sd.last_error = "sd_ctx_opt_create failed.";
+        return JNI_FALSE;
+    }
 
     sd_status_t st = sd_opt_set_string(opt, "model_path", model_path.c_str());
     if (st == SD_STATUS_OK) st = sd_opt_set_int(opt, "n_threads", std::clamp<int>(n_threads, 1, 8));
     if (st == SD_STATUS_OK) st = sd_opt_set_bool(opt, "run_once", run_once == JNI_TRUE);
+    // Low-RAM Android guardrails (8 GB LMKD safe)
+    if (st == SD_STATUS_OK) st = sd_opt_set_bool(opt, "enable_mmap", true);
+    if (st == SD_STATUS_OK) st = sd_opt_set_bool(opt, "batched_cfg", false);
+    if (st == SD_STATUS_OK) st = sd_opt_set_bool(opt, "disable_prefetch", true);
+    if (st == SD_STATUS_OK) st = sd_opt_set_int(opt, "conditioning_cache_size", 0);
+    if (st == SD_STATUS_OK) st = sd_opt_set_string(opt, "segmented_compute", "on");
+    if (st == SD_STATUS_OK) st = sd_opt_set_string(opt, "max_ram", "1.5");
     if (st == SD_STATUS_OK && !vae_path.empty()) st = sd_opt_set_string(opt, "vae_path", vae_path.c_str());
     if (st == SD_STATUS_OK && !taesd_path.empty()) st = sd_opt_set_string(opt, "taesd_path", taesd_path.c_str());
 
@@ -680,13 +760,16 @@ Java_com_akhm_app_AkhmNative_nativeSdLoad(
     sd_opt_free(opt);
 
     if (st != SD_STATUS_OK || !ctx) {
-        LOGE("sd_ctx_create failed: %s", sd_get_last_error() ? sd_get_last_error() : "unknown");
+        const char* err = sd_get_last_error();
+        g_sd.last_error = (err && err[0]) ? err : ("sd_ctx_create failed (status=" + std::to_string(static_cast<int>(st)) + ")");
+        LOGE("sd_ctx_create failed: %s", g_sd.last_error.c_str());
         return JNI_FALSE;
     }
 
     g_sd.ctx = ctx;
+    g_sd.cancel_ctx.store(ctx, std::memory_order_release);
     g_sd.loaded_model = model_path;
-    LOGI("Stable Diffusion context ready: %s", model_path.c_str());
+    LOGI("Stable Diffusion context ready (mmap+lowRAM): %s", model_path.c_str());
     return JNI_TRUE;
 }
 
@@ -698,14 +781,19 @@ Java_com_akhm_app_AkhmNative_nativeSdUnload(JNIEnv* /*env*/, jobject /*thiz*/) {
 
 JNIEXPORT jstring JNICALL
 Java_com_akhm_app_AkhmNative_nativeSdLastError(JNIEnv* env, jobject /*thiz*/) {
+    std::lock_guard<std::mutex> lock(g_sd.mtx);
+    if (!g_sd.last_error.empty()) {
+        return env->NewStringUTF(g_sd.last_error.c_str());
+    }
     const char* err = sd_get_last_error();
     return env->NewStringUTF(err ? err : "");
 }
 
 JNIEXPORT void JNICALL
 Java_com_akhm_app_AkhmNative_nativeSdCancel(JNIEnv* /*env*/, jobject /*thiz*/) {
-    if (g_sd.ctx) {
-        sd_cancel_generation(g_sd.ctx, SD_CANCEL_ALL);
+    sd_ctx_t* ctx = g_sd.cancel_ctx.load(std::memory_order_acquire);
+    if (ctx) {
+        sd_cancel_generation(ctx, SD_CANCEL_ALL);
     }
 }
 
@@ -726,23 +814,33 @@ Java_com_akhm_app_AkhmNative_nativeSdGenerate(
     jobject callback
 ) {
     std::lock_guard<std::mutex> lock(g_sd.mtx);
+    g_sd.last_error.clear();
     if (!g_sd.ctx) {
+        g_sd.last_error = "SD context not loaded.";
         LOGE("nativeSdGenerate called before SD context loaded");
         return nullptr;
     }
 
     sd_cancel_generation(g_sd.ctx, SD_CANCEL_RESET);
 
-    SdProgressBridge bridge{env, callback, nullptr};
+    SdProgressBridge bridge{};
+    ScopedProgressGuard progress_guard{g_sd.ctx, env, &bridge};
     if (callback) {
-        jclass cls = env->GetObjectClass(callback);
-        if (cls) {
-            bridge.on_progress = env->GetMethodID(cls, "onProgress", "(II)V");
-            env->DeleteLocalRef(cls);
+        JavaVM* vm = nullptr;
+        if (env->GetJavaVM(&vm) == JNI_OK && vm) {
+            bridge.vm = vm;
+            bridge.callback_global = env->NewGlobalRef(callback);
+            jclass cls = env->GetObjectClass(callback);
+            if (cls) {
+                bridge.on_progress = env->GetMethodID(cls, "onProgress", "(II)V");
+                env->DeleteLocalRef(cls);
+            }
+            if (bridge.callback_global && bridge.on_progress) {
+                sd_progress_options_t popts{};
+                popts.console_progress = false;
+                sd_ctx_set_progress_callback(g_sd.ctx, sd_progress_trampoline, &bridge, &popts);
+            }
         }
-        sd_progress_options_t popts{};
-        popts.console_progress = false;
-        sd_ctx_set_progress_callback(g_sd.ctx, sd_progress_trampoline, &bridge, &popts);
     }
 
     const std::string prompt = jstr_to_std(env, jprompt);
@@ -751,17 +849,28 @@ Java_com_akhm_app_AkhmNative_nativeSdGenerate(
     const std::string lora_path = jstr_to_std(env, jlora_path);
 
     sd_img_gen_opt_t* opt = sd_img_gen_opt_create();
-    if (!opt) return nullptr;
+    if (!opt) {
+        g_sd.last_error = "sd_img_gen_opt_create failed.";
+        return nullptr;
+    }
+
+    const int safe_w = (std::clamp<int>(width, 256, 768) / 8) * 8;
+    const int safe_h = (std::clamp<int>(height, 256, 768) / 8) * 8;
 
     sd_status_t st = sd_opt_set_string(opt, "prompt", prompt.c_str());
     if (st == SD_STATUS_OK && !neg.empty()) st = sd_opt_set_string(opt, "negative_prompt", neg.c_str());
-    if (st == SD_STATUS_OK) st = sd_opt_set_int(opt, "width", std::clamp<int>(width, 256, 768));
-    if (st == SD_STATUS_OK) st = sd_opt_set_int(opt, "height", std::clamp<int>(height, 256, 768));
+    if (st == SD_STATUS_OK) st = sd_opt_set_int(opt, "width", safe_w);
+    if (st == SD_STATUS_OK) st = sd_opt_set_int(opt, "height", safe_h);
     if (st == SD_STATUS_OK) st = sd_opt_set_int(opt, "sample.steps", std::clamp<int>(steps, 1, 50));
     if (st == SD_STATUS_OK) st = sd_opt_set_float(opt, "sample.guidance.txt_cfg", cfg_scale);
     if (st == SD_STATUS_OK) st = sd_opt_set_int(opt, "seed", static_cast<int64_t>(seed));
     if (st == SD_STATUS_OK && !sampler.empty()) st = sd_opt_set_string(opt, "sample.method", sampler.c_str());
     if (st == SD_STATUS_OK) st = sd_opt_set_bool(opt, "vae_tiling.enabled", vae_tiling == JNI_TRUE);
+    if (st == SD_STATUS_OK && vae_tiling == JNI_TRUE) {
+        st = sd_opt_set_int(opt, "vae_tiling.tile_size_w", 128);
+        if (st == SD_STATUS_OK) st = sd_opt_set_int(opt, "vae_tiling.tile_size_h", 128);
+        if (st == SD_STATUS_OK) st = sd_opt_set_float(opt, "vae_tiling.target_overlap", 0.25f);
+    }
     if (st == SD_STATUS_OK && !lora_path.empty()) {
         sd_lora_t lora{};
         lora.is_high_noise = false;
@@ -788,8 +897,9 @@ Java_com_akhm_app_AkhmNative_nativeSdGenerate(
             }
         }
     } else {
-        LOGE("sd_generate_image failed (status=%d): %s",
-             static_cast<int>(st), sd_get_last_error() ? sd_get_last_error() : "none");
+        const char* err = sd_get_last_error();
+        g_sd.last_error = (err && err[0]) ? err : ("sd_generate_image failed (status=" + std::to_string(static_cast<int>(st)) + ")");
+        LOGE("sd_generate_image failed: %s", g_sd.last_error.c_str());
     }
 
     if (res) sd_result_free(res);
