@@ -680,7 +680,7 @@ class AkhmCore(private val context: Context) {
 
     suspend fun unloadLlmSync() = withContext(nativeDispatcher) {
         if (AkhmNative.llmAvailable) {
-            AkhmNative.nativeLlmStop(Long.MAX_VALUE)
+            AkhmNative.nativeLlmStop(0L)
             AkhmNative.nativeLlmUnload()
         }
         activeLlmPath = null
@@ -860,7 +860,7 @@ class AkhmCore(private val context: Context) {
     }
 
     fun shutdownAsync() {
-        if (AkhmNative.llmAvailable) AkhmNative.nativeLlmStop(Long.MAX_VALUE)
+        if (AkhmNative.llmAvailable) AkhmNative.nativeLlmStop(0L)
         activeLlmPath = null
         activeHasVision = false
         activeSupportsThinking = false
