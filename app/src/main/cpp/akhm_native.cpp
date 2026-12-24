@@ -316,6 +316,8 @@ void llm_free_locked() {
     g_llm.cached_tokens.clear();
     g_llm.checkpoints.clear();
     clear_vision_cache_locked();
+    g_llm.active_gen_id.store(0, std::memory_order_release);
+    g_llm.cancelled_gen_id.store(0, std::memory_order_release);
     g_llm.unload_requested.store(false, std::memory_order_release);
 
     {
@@ -584,6 +586,9 @@ Java_com_akhm_app_AkhmNative_nativeLlmLoad(
     g_llm.cached_tokens.clear();
     g_llm.checkpoints.clear();
     clear_vision_cache_locked();
+    g_llm.active_gen_id.store(0, std::memory_order_release);
+    g_llm.cancelled_gen_id.store(0, std::memory_order_release);
+    g_llm.unload_requested.store(false, std::memory_order_release);
 
     {
         std::lock_guard<std::mutex> mlk(g_llm.meta_mtx);
@@ -952,10 +957,18 @@ Java_com_akhm_app_AkhmNative_nativeLlmGenerateUtf8(
                 marker_count = count_substring(prompt, marker);
             }
 
+            bool vision_add_special = false;
+            if (llama_vocab_get_add_bos(g_llm.vocab)) {
+                const llama_token bos_tok = llama_vocab_bos(g_llm.vocab);
+                const char* bos_txt = (bos_tok != LLAMA_TOKEN_NULL) ? llama_vocab_get_text(g_llm.vocab, bos_tok) : nullptr;
+                const bool starts_with_bos = (bos_txt != nullptr && bos_txt[0] != '\0' &&
+                                              prompt.compare(0, std::strlen(bos_txt), bos_txt) == 0);
+                vision_add_special = !starts_with_bos;
+            }
             mtmd_input_text inp{};
             inp.text = prompt.c_str();
             inp.text_len = prompt.size();
-            inp.add_special = false;
+            inp.add_special = vision_add_special;
             inp.parse_special = true;
 
             mtmd_input_chunks* chunks = mtmd_input_chunks_init();
@@ -1010,6 +1023,12 @@ Java_com_akhm_app_AkhmNative_nativeLlmGenerateUtf8(
             return -1.0f;
         }
         prompt_tokens.resize(static_cast<size_t>(n_tok));
+        if (llama_vocab_get_add_bos(g_llm.vocab)) {
+            const llama_token bos_tok = llama_vocab_bos(g_llm.vocab);
+            if (bos_tok != LLAMA_TOKEN_NULL && !prompt_tokens.empty() && prompt_tokens[0] != bos_tok) {
+                prompt_tokens.insert(prompt_tokens.begin(), bos_tok);
+            }
+        }
 
         // D6 safety net: Kotlin already drops whole old turns; only clamp if a single turn exceeds n_ctx
         const int max_prompt = std::max(128, g_llm.n_ctx - 128);
@@ -1214,7 +1233,13 @@ Java_com_akhm_app_AkhmNative_nativeLlmGenerateUtf8(
         if (is_stopped(gen_id)) break;
 
         llama_token tok = llama_sampler_sample(smpl, g_llm.ctx, -1);
-        if (llama_vocab_is_eog(g_llm.vocab, tok)) break;
+        if (llama_vocab_is_eog(g_llm.vocab, tok)) {
+            if (generated == 0) {
+                LOGI("Immediate EOG token=%d at n_past=%d (used_vision=%d)",
+                     static_cast<int>(tok), static_cast<int>(n_past), used_vision ? 1 : 0);
+            }
+            break;
+        }
 
         if (generated == 0) {
             ttft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
