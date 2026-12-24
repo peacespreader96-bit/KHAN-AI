@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">KHAN-AI</string>
+    <string name="app_subtitle_offline">Local AI</string>
+    <string name="drawer_chats_title">KHAN-AI Chats</string>
+
+    <!-- Overflow menu -->
+    <string name="menu_more_options">More options</string>
+    <string name="menu_model_hub">Model Hub</string>
+    <string name="menu_system_instructions">System Instructions</string>
+    <string name="menu_about">About</string>
+
+    <!-- Bottom tabs -->
+    <string name="tab_chat">Chat</string>
+    <string name="tab_models">Models</string>
+    <string name="tab_device">Device</string>
+
+    <!-- Chat -->
+    <string name="chat_empty_title">Ready for Local AI</string>
+    <string name="chat_empty_body">Select an Active Model from the top bar, browse the Model Hub from the menu, or attach images and PDF/DOCX/TXT files.</string>
+    <string name="chat_input_placeholder">Message KHAN-AI…</string>
+    <string name="cd_attach_file">Attach file or image</string>
+    <string name="cd_stop_generation">Stop generation</string>
+    <string name="cd_send_message">Send message</string>
+    <string name="cd_open_chats">Open chats drawer</string>
+
+    <!-- Thinking 3-state -->
+    <string name="thinking_on">Thinking: On</string>
+    <string name="thinking_off">Thinking: Off</string>
+    <string name="thinking_always_on">Thinking: Always On</string>
+
+    <!-- Standardized Section 9 Terminology -->
+    <string name="label_memory_usage">Memory Usage</string>
+    <string name="label_model_library">Model Library</string>
+    <string name="label_model_details">Model Details</string>
+    <string name="label_download_manager">Download Manager</string>
+    <string name="label_active_model">Active Model</string>
+    <string name="label_model_configuration">Model Configuration</string>
+    <string name="label_inference_settings">Inference Settings</string>
+    <string name="label_context_length">Context Length</string>
+    <string name="label_cpu_threads">CPU Threads</string>
+    <string name="label_kv_cache">KV Cache</string>
+    <string name="label_mmap">Memory Mapping (mmap)</string>
+    <string name="label_image_detail_standard">Image Detail: Standard (256 tokens)</string>
+    <string name="label_image_detail_high">Image Detail: High (512 tokens)</string>
+    <string name="label_performance_settings">Performance Settings</string>
+    <string name="label_device_information">Device Information</string>
+    <string name="label_application_logs">Application Logs</string>
+    <string name="action_copy_logs">Copy Logs</string>
+    <string name="action_import_gguf">Import GGUF</string>
+    <string name="action_import_vision_projector">Import Vision Projector</string>
+    <string name="action_reload">Reload</string>
+    <string name="reload_to_apply_notice">Model Configuration changed. Reload to apply.</string>
+
+    <!-- Welcome Dialog (exact required copy) -->
+    <string name="welcome_headline">Run Local AI Models. Text &amp; Vision. Faster Than Ever.</string>
+    <string name="welcome_subcopy">Powered by KHAN-AI. Built for speed, privacy and on-device intelligence.</string>
+    <string name="welcome_credit">Made by Afroz Khan</string>
+    <string name="welcome_follow_prompt">If you like my work, follow me.</string>
+    <string name="welcome_instagram_label">Instagram: @ans_afroz_khan</string>
+    <string name="welcome_cta">Get Started</string>
+
+    <!-- About -->
+    <string name="about_developer">Developer: Afroz Khan</string>
+    <string name="about_instagram_url">https://www.instagram.com/ans_afroz_khan/</string>
+    <string name="about_llama_commit">cc69a1f76b99</string>
+</resources>

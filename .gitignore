@@ -1,0 +1,15 @@
+# Never commit vendored llama.cpp or build outputs
+app/src/main/cpp/llama.cpp/
+app/.cxx/
+.gradle/
+build/
+app/build/
+dist/
+local.properties
+*.iml
+.idea/
+*.keystore
+*.jks
+*.apk
+*.aab
+.DS_Store
