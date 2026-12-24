@@ -2,6 +2,7 @@ package com.akhm.app.ui.models
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -145,8 +146,8 @@ fun ModelsTab(
                         modifier = Modifier.weight(1f)
                     )
                     Spacer(Modifier.width(8.dp))
-                    Button(onClick = onReloadActive, enabled = !llmLoading) {
-                        Text(stringResource(R.string.action_reload))
+                    Button(onClick = onReloadActive, enabled = !llmLoading, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)) {
+                        Text(stringResource(R.string.action_reload), maxLines = 1, softWrap = false)
                     }
                 }
             }
@@ -185,11 +186,11 @@ fun ModelsTab(
         }
 
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = { onImport("GGUF") }, modifier = Modifier.weight(1f), enabled = !importProgress.active) {
-                Text(stringResource(R.string.action_import_gguf))
+            Button(onClick = { onImport("GGUF") }, modifier = Modifier.weight(1f), enabled = !importProgress.active, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)) {
+                Text(stringResource(R.string.action_import_gguf), maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
             }
-            OutlinedButton(onClick = { onImport("MMPROJ") }, modifier = Modifier.weight(1f), enabled = !importProgress.active) {
-                Text(stringResource(R.string.action_import_vision_projector))
+            OutlinedButton(onClick = { onImport("MMPROJ") }, modifier = Modifier.weight(1f), enabled = !importProgress.active, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)) {
+                Text(stringResource(R.string.action_import_vision_projector), maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
             }
         }
 
@@ -407,9 +408,9 @@ fun ModelsTab(
 @Composable
 private fun LabeledSlider(label: String, value: Float, range: ClosedFloatingPointRange<Float>, intFmt: Boolean = false, onChange: (Float) -> Unit) {
     Column {
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(label, style = MaterialTheme.typography.bodyMedium)
-            Text(if (intFmt) value.roundToInt().toString() else "${"%.2f".format(value)}", fontWeight = FontWeight.SemiBold)
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text(label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f).padding(end = 8.dp), maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(if (intFmt) value.roundToInt().toString() else "${"%.2f".format(value)}", fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
         }
         Slider(value = value.coerceIn(range.start, range.endInclusive), onValueChange = onChange, valueRange = range)
     }
@@ -418,7 +419,7 @@ private fun LabeledSlider(label: String, value: Float, range: ClosedFloatingPoin
 @Composable
 private fun LabeledSwitch(label: String, checked: Boolean, enabled: Boolean = true, onToggle: (Boolean) -> Unit) {
     Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-        Text(label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+        Text(label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f).padding(end = 12.dp))
         Switch(checked = checked, onCheckedChange = onToggle, enabled = enabled)
     }
 }
