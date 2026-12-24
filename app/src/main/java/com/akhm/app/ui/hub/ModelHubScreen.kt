@@ -226,12 +226,12 @@ fun ModelHubDialog(
                         Tab(
                             selected = hubTab == 0,
                             onClick = { hubTab = 0 },
-                            text = { Text("Browse GGUF") }
+                            text = { Text("Browse GGUF", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
                         )
                         Tab(
                             selected = hubTab == 1,
                             onClick = { hubTab = 1 },
-                            text = { Text(if (activeCount > 0) "Downloads ($activeCount)" else "Downloads") }
+                            text = { Text(if (activeCount > 0) "Downloads ($activeCount)" else "Downloads", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
                         )
                     }
 
@@ -460,10 +460,10 @@ private fun RepoDetailPane(
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(onClick = { onOpenInBrowser("https://huggingface.co/${repo.repoId}") }) {
-                            Text("Open on Hugging Face")
+                            Text("Open on HF", maxLines = 1, softWrap = false)
                         }
                         OutlinedButton(onClick = onOpenTokenDialog) {
-                            Text("Add Token")
+                            Text("Add Token", maxLines = 1, softWrap = false)
                         }
                     }
                 }
@@ -528,7 +528,7 @@ private fun RepoDetailPane(
                             Button(onClick = { onDownload(item, includeMmproj) }) {
                                 Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("Download")
+                                Text("Download", maxLines = 1, softWrap = false)
                             }
                         }
                     }
@@ -608,7 +608,7 @@ private fun DownloadsPane(
                                 OutlinedButton(onClick = { onPause(job.id) }) {
                                     Icon(Icons.Default.Pause, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(4.dp))
-                                    Text("Pause")
+                                    Text("Pause", maxLines = 1, softWrap = false)
                                 }
                                 TextButton(onClick = { onCancel(job.id) }) { Text("Cancel") }
                             }
@@ -620,7 +620,7 @@ private fun DownloadsPane(
                                         modifier = Modifier.size(16.dp)
                                     )
                                     Spacer(Modifier.width(4.dp))
-                                    Text(if (job.status == "FAILED") "Retry" else "Resume")
+                                    Text(if (job.status == "FAILED") "Retry" else "Resume", maxLines = 1, softWrap = false)
                                 }
                                 TextButton(onClick = { onCancel(job.id) }) { Text("Cancel") }
                             }
