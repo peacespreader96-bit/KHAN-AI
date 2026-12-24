@@ -25,9 +25,9 @@
     <string name="cd_open_chats">Open chats drawer</string>
 
     <!-- Thinking 3-state -->
-    <string name="thinking_on">Thinking: On</string>
-    <string name="thinking_off">Thinking: Off</string>
-    <string name="thinking_always_on">Thinking: Always On</string>
+    <string name="thinking_on">Think: On</string>
+    <string name="thinking_off">Think: Off</string>
+    <string name="thinking_always_on">Think: On</string>
 
     <!-- Standardized Section 9 Terminology -->
     <string name="label_memory_usage">Memory Usage</string>
@@ -48,7 +48,7 @@
     <string name="label_application_logs">Application Logs</string>
     <string name="action_copy_logs">Copy Logs</string>
     <string name="action_import_gguf">Import GGUF</string>
-    <string name="action_import_vision_projector">Import Vision Projector</string>
+    <string name="action_import_vision_projector">Import Vision</string>
     <string name="action_reload">Reload</string>
     <string name="reload_to_apply_notice">Model Configuration changed. Reload to apply.</string>
 
