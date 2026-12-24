@@ -1,6 +1,7 @@
 # Keep JNI native bridge and callback signatures intact under R8
 -keep class com.akhm.app.AkhmNative { *; }
 -keep interface com.akhm.app.TokenCallback { *; }
+-keep class * implements com.akhm.app.TokenCallback { *; }
 -keepclasseswithmembernames class * {
     native <methods>;
 }
