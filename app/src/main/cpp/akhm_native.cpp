@@ -9,8 +9,11 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <fstream>
+#include <limits>
 #include <mutex>
+#include <new>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -29,6 +32,7 @@ namespace {
 
 constexpr size_t MAX_CHECKPOINT_TOTAL_BYTES = 64ULL * 1024ULL * 1024ULL; // 64 MB RAM cap
 constexpr size_t MAX_CHECKPOINT_COUNT = 3;
+constexpr uint32_t MAX_VISION_DIM = 8192U;
 
 struct LastMetrics {
     float ttft_ms = 0.0f;
@@ -51,15 +55,30 @@ static std::string jbytes_to_std(JNIEnv* env, jbyteArray arr) {
     if (len <= 0) return {};
     std::string out(static_cast<size_t>(len), '\0');
     env->GetByteArrayRegion(arr, 0, len, reinterpret_cast<jbyte*>(out.data()));
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return {};
+    }
     return out;
 }
 
 static jbyteArray std_to_jbytes(JNIEnv* env, const std::string& s) {
-    jbyteArray arr = env->NewByteArray(static_cast<jsize>(s.size()));
-    if (!arr) return nullptr;
-    if (!s.empty()) {
-        env->SetByteArrayRegion(arr, 0, static_cast<jsize>(s.size()),
-                                reinterpret_cast<const jbyte*>(s.data()));
+    if (s.size() > static_cast<size_t>(std::numeric_limits<jsize>::max())) {
+        return nullptr;
+    }
+    const jsize sz = static_cast<jsize>(s.size());
+    jbyteArray arr = env->NewByteArray(sz);
+    if (!arr) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return nullptr;
+    }
+    if (sz > 0) {
+        env->SetByteArrayRegion(arr, 0, sz, reinterpret_cast<const jbyte*>(s.data()));
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            env->DeleteLocalRef(arr);
+            return nullptr;
+        }
     }
     return arr;
 }
@@ -67,10 +86,35 @@ static jbyteArray std_to_jbytes(JNIEnv* env, const std::string& s) {
 static std::string jstr_to_std_ascii_path(JNIEnv* env, jstring s) {
     if (!s) return {};
     const char* p = env->GetStringUTFChars(s, nullptr);
-    if (!p) return {};
+    if (!p) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return {};
+    }
     std::string out(p);
     env->ReleaseStringUTFChars(s, p);
     return out;
+}
+
+static int32_t safe_tokenize_estimate(const llama_vocab* vocab, const std::string& text) {
+    if (!vocab || text.empty()) return 0;
+    if (text.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) return -1;
+    const int32_t rc = llama_tokenize(
+        vocab, text.c_str(), static_cast<int32_t>(text.size()), nullptr, 0, false, true
+    );
+    if (rc == std::numeric_limits<int32_t>::min()) return -1;
+    return rc < 0 ? -rc : rc;
+}
+
+// Walk back at most 3 bytes so we never split a multi-byte UTF-8 character across flushes.
+static size_t utf8_safe_prefix_len(const std::string& s, size_t max_len) {
+    size_t len = std::min(max_len, s.size());
+    if (len == 0 || len == s.size()) return len;
+    int back = 0;
+    while (len > 0 && back < 3 && (static_cast<unsigned char>(s[len]) & 0xC0U) == 0x80U) {
+        --len;
+        ++back;
+    }
+    return len;
 }
 
 template <typename T>
@@ -159,6 +203,7 @@ struct LlmState {
     mtmd_context* mtmd = nullptr;
     ggml_threadpool_t tp_gen = nullptr;
     ggml_threadpool_t tp_batch = nullptr;
+    bool using_gen_for_both = false;
 
     // Metadata mirrored under meta_mtx so getters never block on generation
     bool meta_has_vision = false;
@@ -176,6 +221,7 @@ struct LlmState {
     std::vector<std::string> last_additional_stops;
 
     int n_ctx = 4096;
+    int n_batch = 512;
     int n_ubatch = 256;
     int n_threads = 2;
     int n_threads_batch = 4;
@@ -196,6 +242,17 @@ struct LlmState {
 LlmState g_llm;
 std::once_flag g_llama_backend_once;
 
+// RAII guard to restore the batch threadpool if we temporarily pinned prefill to tp_gen
+struct PrefillPoolGuard {
+    bool switched = false;
+    ~PrefillPoolGuard() {
+        if (switched && g_llm.ctx && g_llm.tp_gen && g_llm.tp_batch) {
+            llama_synchronize(g_llm.ctx);
+            llama_attach_threadpool(g_llm.ctx, g_llm.tp_gen, g_llm.tp_batch);
+            g_llm.using_gen_for_both = false;
+        }
+    }
+};
 
 static int32_t decode_tokens_seq0(llama_context * ctx, llama_token * tokens, int32_t n_tokens) {
 #if defined(__clang__)
@@ -301,6 +358,7 @@ void llm_free_locked() {
         ggml_threadpool_free(g_llm.tp_batch);
         g_llm.tp_batch = nullptr;
     }
+    g_llm.using_gen_for_both = false;
     g_llm.chat_templates.reset();
     if (g_llm.model) {
         llama_model_free(g_llm.model);
@@ -574,12 +632,14 @@ Java_com_akhm_app_AkhmNative_nativeLlmLoad(
     g_llm.mtmd = mctx;
     g_llm.tp_gen = tp_gen;
     g_llm.tp_batch = tp_batch;
+    g_llm.using_gen_for_both = false;
     g_llm.supports_thinking = supports_think;
     g_llm.is_hybrid_or_recurrent = is_hybrid_rec;
     g_llm.last_thinking_start_tag.clear();
     g_llm.last_thinking_end_tags.clear();
     g_llm.last_additional_stops.clear();
     g_llm.n_ctx = safe_ctx;
+    g_llm.n_batch = static_cast<int>(cparams.n_batch);
     g_llm.n_ubatch = static_cast<int>(cparams.n_ubatch);
     g_llm.n_threads = gen_threads;
     g_llm.n_threads_batch = fast_batch_threads;
@@ -686,7 +746,7 @@ Java_com_akhm_app_AkhmNative_nativeLlmCountTokensUtf8(JNIEnv* env, jobject /*thi
     if (!g_llm.vocab || !jtext) return -1;
     const std::string text = jbytes_to_std(env, jtext);
     if (text.empty()) return 0;
-    const int n = -llama_tokenize(g_llm.vocab, text.c_str(), static_cast<int32_t>(text.size()), nullptr, 0, false, true);
+    const int32_t n = safe_tokenize_estimate(g_llm.vocab, text);
     return n > 0 ? n : -1;
 }
 
@@ -704,8 +764,8 @@ Java_com_akhm_app_AkhmNative_nativeLlmFormatChatUtf8(
 
     std::vector<std::string> roles;
     std::vector<std::string> contents;
-    roles.reserve(static_cast<size_t>(n));
-    contents.reserve(static_cast<size_t>(n));
+    roles.reserve(static_cast<size_t>(std::max<jsize>(0, n)));
+    contents.reserve(static_cast<size_t>(std::max<jsize>(0, n)));
     for (jsize i = 0; i < n; ++i) {
         auto r = static_cast<jbyteArray>(env->GetObjectArrayElement(jroles, i));
         auto c = static_cast<jbyteArray>(env->GetObjectArrayElement(jcontents, i));
@@ -803,559 +863,612 @@ Java_com_akhm_app_AkhmNative_nativeLlmGenerateUtf8(
     std::lock_guard<std::mutex> lock(g_llm.mtx);
     set_last_error("");
 
+    auto finish_early = [&](float rc) -> jfloat {
+        if (g_llm.unload_requested.load(std::memory_order_acquire)) {
+            llm_free_locked();
+        }
+        return rc;
+    };
+
     if (!g_llm.model || !g_llm.ctx || !g_llm.vocab) {
         set_last_error("No GGUF model is loaded.");
         LOGE("nativeLlmGenerateUtf8 called before model loaded");
-        return -1.0f;
+        return finish_early(-1.0f);
     }
 
     g_llm.active_gen_id.store(static_cast<int64_t>(gen_id), std::memory_order_release);
-    if (is_stopped(gen_id)) return 0.0f;
+    if (is_stopped(gen_id)) return finish_early(0.0f);
 
     jclass cb_cls = env->GetObjectClass(callback);
-    if (!cb_cls) return -1.0f;
+    if (!cb_cls) return finish_early(-1.0f);
     jmethodID on_token = env->GetMethodID(cb_cls, "onTokenUtf8", "([B)V");
     env->DeleteLocalRef(cb_cls);
     if (!on_token) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
         set_last_error("Internal JNI callback mismatch.");
         LOGE("Missing callback method onTokenUtf8([B)V");
-        return -1.0f;
+        return finish_early(-1.0f);
     }
 
-    const auto t_start = std::chrono::steady_clock::now();
-    std::string prompt = jbytes_to_std(env, jprompt_utf8);
-    std::vector<std::string> image_paths;
-    if (jimage_paths) {
-        jsize img_n = env->GetArrayLength(jimage_paths);
-        for (jsize i = 0; i < img_n; ++i) {
-            auto s = static_cast<jstring>(env->GetObjectArrayElement(jimage_paths, i));
-            std::string p = jstr_to_std_ascii_path(env, s);
-            if (s) env->DeleteLocalRef(s);
-            if (!p.empty()) image_paths.push_back(std::move(p));
+    try {
+        const auto t_start = std::chrono::steady_clock::now();
+        std::string prompt = jbytes_to_std(env, jprompt_utf8);
+        std::vector<std::string> image_paths;
+        if (jimage_paths) {
+            const jsize img_n = env->GetArrayLength(jimage_paths);
+            for (jsize i = 0; i < img_n; ++i) {
+                auto s = static_cast<jstring>(env->GetObjectArrayElement(jimage_paths, i));
+                if (env->ExceptionCheck()) {
+                    env->ExceptionClear();
+                    break;
+                }
+                std::string p = jstr_to_std_ascii_path(env, s);
+                if (s) env->DeleteLocalRef(s);
+                if (!p.empty()) image_paths.push_back(std::move(p));
+            }
         }
-    }
 
-    llama_pos n_past = 0;
-    std::vector<llama_token> prompt_tokens;
-    size_t reused_tokens = 0;
-    size_t evaluated_prompt_tokens = 0;
+        llama_pos n_past = 0;
+        std::vector<llama_token> prompt_tokens;
+        size_t reused_tokens = 0;
+        size_t evaluated_prompt_tokens = 0;
+        const int n_batch = std::max(1, g_llm.n_batch);
 
-    const bool used_vision = (!image_paths.empty() && g_llm.mtmd);
-    if (used_vision) {
-        // D7: Check if we can reuse Vision KV cache for a follow-up turn on the same image(s)
-        bool vision_kv_reused = false;
-        if (!g_llm.cached_vision_paths.empty() &&
-            g_llm.cached_vision_paths == image_paths &&
-            !g_llm.cached_vision_prompt_prefix.empty() &&
-            prompt.size() > g_llm.cached_vision_prompt_prefix.size() &&
-            prompt.compare(0, g_llm.cached_vision_prompt_prefix.size(), g_llm.cached_vision_prompt_prefix) == 0 &&
-            g_llm.cached_vision_n_past > 0) {
-            const std::string delta_text = prompt.substr(g_llm.cached_vision_prompt_prefix.size());
-            const std::string marker = mtmd_default_marker();
-            if (delta_text.find(marker) == std::string::npos) {
-                llama_memory_t mem = llama_get_memory(g_llm.ctx);
-                if (llama_memory_seq_rm(mem, 0, g_llm.cached_vision_n_past, -1)) {
-                    const int n_est = -llama_tokenize(g_llm.vocab, delta_text.c_str(), static_cast<int32_t>(delta_text.size()), nullptr, 0, false, true);
-                    if (n_est > 0 && (g_llm.cached_vision_n_past + n_est) < (g_llm.n_ctx - 16)) {
-                        std::vector<llama_token> delta_toks(static_cast<size_t>(n_est));
-                        const int n_tok = llama_tokenize(g_llm.vocab, delta_text.c_str(), static_cast<int32_t>(delta_text.size()),
-                                                         delta_toks.data(), static_cast<int32_t>(delta_toks.size()), false, true);
-                        if (n_tok > 0) {
-                            delta_toks.resize(static_cast<size_t>(n_tok));
-                            bool ok_delta = true;
-                            const int n_batch = 512;
-                            for (size_t i = 0; i < delta_toks.size(); i += n_batch) {
-                                if (is_stopped(gen_id)) return 0.0f;
-                                const int chunk = static_cast<int>(std::min<size_t>(n_batch, delta_toks.size() - i));
-                                if (decode_tokens_seq0(g_llm.ctx, delta_toks.data() + i, chunk) != 0) {
-                                    ok_delta = false;
-                                    break;
+        const bool used_vision = (!image_paths.empty() && g_llm.mtmd);
+        if (used_vision) {
+            // D7: Check if we can reuse Vision KV cache for a follow-up turn on the same image(s)
+            bool vision_kv_reused = false;
+            if (!g_llm.cached_vision_paths.empty() &&
+                g_llm.cached_vision_paths == image_paths &&
+                !g_llm.cached_vision_prompt_prefix.empty() &&
+                prompt.size() > g_llm.cached_vision_prompt_prefix.size() &&
+                prompt.compare(0, g_llm.cached_vision_prompt_prefix.size(), g_llm.cached_vision_prompt_prefix) == 0 &&
+                g_llm.cached_vision_n_past > 0) {
+                const std::string delta_text = prompt.substr(g_llm.cached_vision_prompt_prefix.size());
+                const std::string marker = mtmd_default_marker();
+                if (delta_text.find(marker) == std::string::npos) {
+                    llama_memory_t mem = llama_get_memory(g_llm.ctx);
+                    if (llama_memory_seq_rm(mem, 0, g_llm.cached_vision_n_past, -1)) {
+                        const int32_t n_est = safe_tokenize_estimate(g_llm.vocab, delta_text);
+                        if (n_est > 0 && (g_llm.cached_vision_n_past + n_est) < (g_llm.n_ctx - 16)) {
+                            std::vector<llama_token> delta_toks(static_cast<size_t>(n_est));
+                            const int n_tok = llama_tokenize(
+                                g_llm.vocab, delta_text.c_str(), static_cast<int32_t>(delta_text.size()),
+                                delta_toks.data(), static_cast<int32_t>(delta_toks.size()), false, true
+                            );
+                            if (n_tok > 0) {
+                                delta_toks.resize(static_cast<size_t>(n_tok));
+                                bool ok_delta = true;
+                                for (size_t i = 0; i < delta_toks.size(); i += static_cast<size_t>(n_batch)) {
+                                    if (is_stopped(gen_id)) {
+                                        clear_vision_cache_locked();
+                                        return finish_early(0.0f);
+                                    }
+                                    const int chunk = static_cast<int>(std::min<size_t>(static_cast<size_t>(n_batch), delta_toks.size() - i));
+                                    if (decode_tokens_seq0(g_llm.ctx, delta_toks.data() + i, chunk) != 0) {
+                                        ok_delta = false;
+                                        break;
+                                    }
+                                }
+                                if (ok_delta) {
+                                    reused_tokens = static_cast<size_t>(g_llm.cached_vision_n_past);
+                                    evaluated_prompt_tokens = delta_toks.size();
+                                    n_past = g_llm.cached_vision_n_past + static_cast<llama_pos>(delta_toks.size());
+                                    g_llm.cached_vision_prompt_prefix = prompt;
+                                    g_llm.cached_vision_n_past = n_past;
+                                    vision_kv_reused = true;
+                                    LOGI("Vision KV reused: %zu tokens cached, %zu delta tokens decoded", reused_tokens, evaluated_prompt_tokens);
+                                } else if (is_stopped(gen_id)) {
+                                    clear_vision_cache_locked();
+                                    return finish_early(0.0f);
                                 }
                             }
-                            if (ok_delta) {
-                                reused_tokens = static_cast<size_t>(g_llm.cached_vision_n_past);
-                                evaluated_prompt_tokens = delta_toks.size();
-                                n_past = g_llm.cached_vision_n_past + static_cast<llama_pos>(delta_toks.size());
-                                g_llm.cached_vision_prompt_prefix = prompt;
-                                g_llm.cached_vision_n_past = n_past;
-                                vision_kv_reused = true;
-                                LOGI("Vision KV reused: %zu tokens cached, %zu delta tokens decoded", reused_tokens, evaluated_prompt_tokens);
+                        }
+                    }
+                }
+            }
+
+            if (!vision_kv_reused) {
+                llama_memory_clear(llama_get_memory(g_llm.ctx), true);
+                g_llm.cached_tokens.clear();
+                g_llm.checkpoints.clear();
+                clear_vision_cache_locked();
+
+                std::vector<mtmd_bitmap*> bitmaps;
+                auto init_opt = mtmd_helper_init_opt_default();
+                uint32_t first_w = 0, first_h = 0;
+
+                const jsize rgb_count = jimage_rgbs ? env->GetArrayLength(jimage_rgbs) : 0;
+                std::vector<jint> widths(static_cast<size_t>(std::max<jsize>(0, rgb_count)), 0);
+                std::vector<jint> heights(static_cast<size_t>(std::max<jsize>(0, rgb_count)), 0);
+                if (rgb_count > 0 && jimage_widths && jimage_heights) {
+                    const jsize wn = std::min(rgb_count, env->GetArrayLength(jimage_widths));
+                    const jsize hn = std::min(rgb_count, env->GetArrayLength(jimage_heights));
+                    if (wn > 0) env->GetIntArrayRegion(jimage_widths, 0, wn, widths.data());
+                    if (hn > 0) env->GetIntArrayRegion(jimage_heights, 0, hn, heights.data());
+                    if (env->ExceptionCheck()) env->ExceptionClear();
+                }
+
+                for (size_t idx = 0; idx < image_paths.size(); ++idx) {
+                    mtmd_bitmap* bmp = nullptr;
+                    if (static_cast<jsize>(idx) < rgb_count && jimage_rgbs) {
+                        jobject buf_obj = env->GetObjectArrayElement(jimage_rgbs, static_cast<jsize>(idx));
+                        if (env->ExceptionCheck()) {
+                            env->ExceptionClear();
+                            buf_obj = nullptr;
+                        }
+                        if (buf_obj) {
+                            const jint raw_w = widths[idx];
+                            const jint raw_h = heights[idx];
+                            void* ptr = env->GetDirectBufferAddress(buf_obj);
+                            const jlong cap = env->GetDirectBufferCapacity(buf_obj);
+                            if (ptr && raw_w > 0 && raw_h > 0 && cap > 0) {
+                                const uint32_t w = static_cast<uint32_t>(raw_w);
+                                const uint32_t h = static_cast<uint32_t>(raw_h);
+                                if (w <= MAX_VISION_DIM && h <= MAX_VISION_DIM) {
+                                    const uint64_t pixels = static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
+                                    if (static_cast<uint64_t>(cap) / 3ULL >= pixels) {
+                                        bmp = mtmd_bitmap_init(w, h, static_cast<const unsigned char*>(ptr));
+                                    }
+                                }
+                            }
+                            env->DeleteLocalRef(buf_obj);
+                        }
+                    }
+                    if (!bmp) {
+                        auto w = mtmd_helper_bitmap_init_from_file(g_llm.mtmd, image_paths[idx].c_str(), false, init_opt);
+                        bmp = w.bitmap;
+                    }
+                    if (bmp) {
+                        if (first_w == 0) {
+                            first_w = mtmd_bitmap_get_nx(bmp);
+                            first_h = mtmd_bitmap_get_ny(bmp);
+                        }
+                        bitmaps.push_back(bmp);
+                    } else {
+                        LOGE("Failed to load vision bitmap for %s", image_paths[idx].c_str());
+                    }
+                }
+
+                if (bitmaps.empty()) {
+                    set_last_error("Failed to decode attached image into RGB bitmap.");
+                    return finish_early(-1.0f);
+                }
+
+                const std::string marker = mtmd_default_marker();
+                size_t marker_count = count_substring(prompt, marker);
+                if (marker_count != bitmaps.size()) {
+                    LOGI("Reconciling vision markers: found %zu, bitmaps %zu", marker_count, bitmaps.size());
+                    prompt = erase_all_substring(prompt, marker);
+                    std::string injected;
+                    for (size_t i = 0; i < bitmaps.size(); ++i) {
+                        injected += marker;
+                        injected += "\n";
+                    }
+                    prompt = injected + prompt;
+                    marker_count = count_substring(prompt, marker);
+                }
+
+                bool vision_add_special = false;
+                if (llama_vocab_get_add_bos(g_llm.vocab)) {
+                    const llama_token bos_tok = llama_vocab_bos(g_llm.vocab);
+                    const char* bos_txt = (bos_tok != LLAMA_TOKEN_NULL) ? llama_vocab_get_text(g_llm.vocab, bos_tok) : nullptr;
+                    const bool starts_with_bos = (bos_txt != nullptr && bos_txt[0] != '\0' &&
+                                                  prompt.compare(0, std::strlen(bos_txt), bos_txt) == 0);
+                    vision_add_special = !starts_with_bos;
+                }
+                mtmd_input_text inp{};
+                inp.text = prompt.c_str();
+                inp.text_len = prompt.size();
+                inp.add_special = vision_add_special;
+                inp.parse_special = true;
+
+                mtmd_input_chunks* chunks = mtmd_input_chunks_init();
+                int32_t tok_rc = mtmd_tokenize(g_llm.mtmd, chunks, &inp, bitmaps.data(), bitmaps.size());
+                int32_t eval_rc = -1;
+                if (tok_rc == 0) {
+                    eval_rc = mtmd_helper_eval_chunks(g_llm.mtmd, g_llm.ctx, chunks, 0, 0, g_llm.n_ubatch, true, &n_past);
+                }
+                mtmd_input_chunks_free(chunks);
+                for (auto* b : bitmaps) mtmd_bitmap_free(b);
+
+                if (is_stopped(gen_id)) {
+                    clear_vision_cache_locked();
+                    return finish_early(0.0f);
+                }
+                if (tok_rc != 0) {
+                    set_last_error("Vision tokenize failed (rc=" + std::to_string(tok_rc) +
+                                   ", markers=" + std::to_string(marker_count) +
+                                   ", bitmaps=" + std::to_string(bitmaps.size()) +
+                                   ", img=" + std::to_string(first_w) + "x" + std::to_string(first_h) + ").");
+                    LOGE("Vision tokenize failed rc=%d", tok_rc);
+                    return finish_early(-1.0f);
+                }
+                if (eval_rc != 0) {
+                    set_last_error("Vision eval failed (rc=" + std::to_string(eval_rc) +
+                                   ", n_ctx=" + std::to_string(g_llm.n_ctx) +
+                                   "). Try enabling KV Cache Q8_0 in Models and reloading.");
+                    LOGE("Vision eval failed rc=%d", eval_rc);
+                    return finish_early(-1.0f);
+                }
+                evaluated_prompt_tokens = static_cast<size_t>(std::max<llama_pos>(0, n_past));
+                g_llm.cached_vision_paths = image_paths;
+                g_llm.cached_vision_prompt_prefix = prompt;
+                g_llm.cached_vision_n_past = n_past;
+            }
+        } else {
+            // --- Text-only prefill with KV prefix reuse + D7 checkpoint fallback ---
+            clear_vision_cache_locked();
+            const std::string marker = mtmd_default_marker();
+            if (prompt.find(marker) != std::string::npos) {
+                prompt = erase_all_substring(prompt, marker);
+            }
+
+            const int32_t n_est = safe_tokenize_estimate(g_llm.vocab, prompt);
+            if (n_est <= 0) {
+                set_last_error("Prompt tokenization failed.");
+                return finish_early(-1.0f);
+            }
+
+            prompt_tokens.resize(static_cast<size_t>(n_est));
+            const int n_tok = llama_tokenize(
+                g_llm.vocab, prompt.c_str(), static_cast<int32_t>(prompt.size()),
+                prompt_tokens.data(), static_cast<int32_t>(prompt_tokens.size()), false, true
+            );
+            if (n_tok <= 0) {
+                set_last_error("Prompt tokenization returned empty tokens.");
+                return finish_early(-1.0f);
+            }
+            prompt_tokens.resize(static_cast<size_t>(n_tok));
+            if (llama_vocab_get_add_bos(g_llm.vocab)) {
+                const llama_token bos_tok = llama_vocab_bos(g_llm.vocab);
+                if (bos_tok != LLAMA_TOKEN_NULL && !prompt_tokens.empty() && prompt_tokens[0] != bos_tok) {
+                    prompt_tokens.insert(prompt_tokens.begin(), bos_tok);
+                }
+            }
+
+            // D6 safety net: Kotlin already drops whole old turns; only clamp if a single turn exceeds n_ctx
+            const int max_prompt = std::max(128, g_llm.n_ctx - 128);
+            if (static_cast<int>(prompt_tokens.size()) > max_prompt) {
+                prompt_tokens.resize(static_cast<size_t>(max_prompt));
+            }
+
+            size_t common = 0;
+            const size_t lim = std::min(g_llm.cached_tokens.size(), prompt_tokens.size());
+            while (common < lim && g_llm.cached_tokens[common] == prompt_tokens[common]) {
+                ++common;
+            }
+            if (common == prompt_tokens.size() && common > 0) {
+                --common;
+            }
+
+            llama_memory_t mem = llama_get_memory(g_llm.ctx);
+            if (common == 0) {
+                common = try_restore_checkpoint_locked(prompt_tokens);
+                if (common == 0) {
+                    llama_memory_clear(mem, false);
+                }
+            } else if (!llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(common), -1)) {
+                LOGI("KV partial seq_rm rejected (hybrid/recurrent); trying checkpoint restore");
+                common = try_restore_checkpoint_locked(prompt_tokens);
+                if (common == 0) {
+                    llama_memory_clear(mem, false);
+                }
+            }
+            reused_tokens = common;
+            evaluated_prompt_tokens = prompt_tokens.size() - common;
+
+            // Avoid redundant llama_synchronize/attach_threadpool calls when pool state already matches
+            PrefillPoolGuard pool_guard;
+            const bool want_gen_for_both = (evaluated_prompt_tokens <= 64 && g_llm.tp_gen != nullptr);
+            if (want_gen_for_both && !g_llm.using_gen_for_both) {
+                llama_synchronize(g_llm.ctx);
+                llama_attach_threadpool(g_llm.ctx, g_llm.tp_gen, g_llm.tp_gen);
+                g_llm.using_gen_for_both = true;
+                pool_guard.switched = true;
+            } else if (!want_gen_for_both && g_llm.using_gen_for_both && g_llm.tp_gen && g_llm.tp_batch) {
+                llama_synchronize(g_llm.ctx);
+                llama_attach_threadpool(g_llm.ctx, g_llm.tp_gen, g_llm.tp_batch);
+                g_llm.using_gen_for_both = false;
+            }
+
+            for (size_t i = common; i < prompt_tokens.size(); i += static_cast<size_t>(n_batch)) {
+                if (is_stopped(gen_id)) {
+                    g_llm.cached_tokens.clear();
+                    return finish_early(0.0f);
+                }
+                const int chunk = static_cast<int>(std::min<size_t>(static_cast<size_t>(n_batch), prompt_tokens.size() - i));
+                if (decode_tokens_seq0(g_llm.ctx, prompt_tokens.data() + i, chunk) != 0) {
+                    g_llm.cached_tokens.clear();
+                    if (is_stopped(gen_id)) return finish_early(0.0f);
+                    set_last_error("Prefill decode failed (context may be full).");
+                    LOGE("llama_decode prefill failed at offset %zu", i);
+                    return finish_early(-1.0f);
+                }
+            }
+            // pool_guard destructor restores batch pool before decode loop if switched
+            g_llm.cached_tokens = prompt_tokens;
+            n_past = static_cast<llama_pos>(prompt_tokens.size());
+        }
+
+        const auto t_prefill_done = std::chrono::steady_clock::now();
+        const double prefill_secs = std::chrono::duration<double>(t_prefill_done - t_start).count();
+
+        // --- Sampler chain (+ optional A5 Reasoning Budget) ---
+        llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
+        sparams.no_perf = true;
+        llama_sampler* smpl = llama_sampler_chain_init(sparams);
+
+        if (reasoning_budget > 0 && enable_thinking && g_llm.supports_thinking && !g_llm.last_thinking_end_tags.empty()) {
+            std::vector<llama_tokens> start_seqs;
+            std::vector<llama_tokens> end_seqs;
+            auto tokenize_tag = [&](const std::string& tag) -> llama_tokens {
+                llama_tokens toks;
+                if (tag.empty()) return toks;
+                const int32_t n = safe_tokenize_estimate(g_llm.vocab, tag);
+                if (n > 0) {
+                    toks.resize(static_cast<size_t>(n));
+                    const int w = llama_tokenize(g_llm.vocab, tag.c_str(), static_cast<int32_t>(tag.size()), toks.data(), n, false, true);
+                    if (w > 0) toks.resize(static_cast<size_t>(w));
+                    else toks.clear();
+                }
+                return toks;
+            };
+            if (!g_llm.last_thinking_start_tag.empty()) {
+                auto st = tokenize_tag(g_llm.last_thinking_start_tag);
+                if (!st.empty()) start_seqs.push_back(std::move(st));
+            }
+            for (const auto& et : g_llm.last_thinking_end_tags) {
+                auto toks = tokenize_tag(et);
+                if (!toks.empty()) end_seqs.push_back(std::move(toks));
+            }
+            if (!end_seqs.empty()) {
+                bool prompt_opened = false;
+                {
+                    std::lock_guard<std::mutex> mlk(g_llm.meta_mtx);
+                    prompt_opened = g_llm.meta_last_prompt_opened_think;
+                }
+                llama_tokens forced = end_seqs.front();
+                auto init_state = prompt_opened ? REASONING_BUDGET_COUNTING : REASONING_BUDGET_IDLE;
+                llama_sampler* rb = common_reasoning_budget_init(
+                    g_llm.vocab, start_seqs, end_seqs, forced, reasoning_budget, init_state
+                );
+                if (rb) {
+                    llama_sampler_chain_add(smpl, rb);
+                }
+            }
+        }
+
+        if (repeat_penalty > 1.001f) {
+            llama_sampler_chain_add(
+                smpl,
+                llama_sampler_init_penalties(
+                    llama_vocab_n_tokens(g_llm.vocab),
+                    64,
+                    repeat_penalty,
+                    0.0f,
+                    0.0f
+                )
+            );
+            const size_t start = prompt_tokens.size() > 64 ? prompt_tokens.size() - 64 : 0;
+            for (size_t i = start; i < prompt_tokens.size(); ++i) {
+                llama_sampler_accept(smpl, prompt_tokens[i]);
+            }
+        }
+        if (temp > 0.0f) {
+            if (top_k > 0) {
+                llama_sampler_chain_add(smpl, llama_sampler_init_top_k(top_k));
+            }
+            llama_sampler_chain_add(smpl, llama_sampler_init_min_p(0.05f, 1));
+            if (top_p > 0.0f && top_p < 1.0f) {
+                llama_sampler_chain_add(smpl, llama_sampler_init_top_p(top_p, 1));
+            }
+            llama_sampler_chain_add(smpl, llama_sampler_init_temp(temp));
+            llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+        } else {
+            llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
+        }
+
+        std::vector<char> piece_buf(256);
+        std::vector<uint8_t> jni_buf;
+        jni_buf.reserve(256);
+        std::string pending_stop_buf; // A4: Holdback buffer for stop strings
+        size_t max_stop_len = 0;
+        for (const auto& s : g_llm.last_additional_stops) {
+            max_stop_len = std::max(max_stop_len, s.size());
+        }
+        int buffered_tokens = 0;
+        auto last_flush = std::chrono::steady_clock::now();
+
+        auto flush_jni = [&]() -> bool {
+            if (jni_buf.empty()) return true;
+            if (jni_buf.size() > static_cast<size_t>(std::numeric_limits<jsize>::max())) {
+                jni_buf.clear();
+                buffered_tokens = 0;
+                return false;
+            }
+            jbyteArray arr = env->NewByteArray(static_cast<jsize>(jni_buf.size()));
+            if (!arr) {
+                if (env->ExceptionCheck()) env->ExceptionClear();
+                jni_buf.clear();
+                buffered_tokens = 0;
+                return false;
+            }
+            env->SetByteArrayRegion(arr, 0, static_cast<jsize>(jni_buf.size()),
+                                    reinterpret_cast<const jbyte*>(jni_buf.data()));
+            env->CallVoidMethod(callback, on_token, arr);
+            env->DeleteLocalRef(arr);
+            jni_buf.clear();
+            buffered_tokens = 0;
+            last_flush = std::chrono::steady_clock::now();
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                return false;
+            }
+            return true;
+        };
+
+        auto push_bytes = [&](const char* data, size_t len, int generated_so_far) -> bool {
+            if (len == 0) return true;
+            jni_buf.insert(jni_buf.end(),
+                           reinterpret_cast<const uint8_t*>(data),
+                           reinterpret_cast<const uint8_t*>(data) + len);
+            ++buffered_tokens;
+            const auto now = std::chrono::steady_clock::now();
+            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_flush).count();
+            if (generated_so_far == 0 || buffered_tokens >= 4 || elapsed_ms >= 32 || jni_buf.size() >= 256) {
+                return flush_jni();
+            }
+            return true;
+        };
+
+        int generated = 0;
+        double ttft_ms = 0.0;
+        const auto t0 = std::chrono::steady_clock::now();
+        const int limit = std::clamp<int>(max_tokens, 1, std::max(1, g_llm.n_ctx - static_cast<int>(n_past) - 4));
+
+        for (int step = 0; step < limit; ++step) {
+            if (is_stopped(gen_id)) break;
+
+            llama_token tok = llama_sampler_sample(smpl, g_llm.ctx, -1);
+            if (llama_vocab_is_eog(g_llm.vocab, tok)) {
+                if (generated == 0) {
+                    LOGI("Immediate EOG token=%d at n_past=%d (used_vision=%d)",
+                         static_cast<int>(tok), static_cast<int>(n_past), used_vision ? 1 : 0);
+                }
+                break;
+            }
+
+            if (generated == 0) {
+                ttft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+            }
+
+            // A5: Preserve reasoning tags even if the model defines them as special tokens
+            int32_t n_bytes = llama_token_to_piece(g_llm.vocab, tok, piece_buf.data(), static_cast<int32_t>(piece_buf.size()), 0, false);
+            if (n_bytes < 0 && n_bytes != std::numeric_limits<int32_t>::min()) {
+                piece_buf.resize(static_cast<size_t>(-n_bytes) + 1);
+                n_bytes = llama_token_to_piece(g_llm.vocab, tok, piece_buf.data(), static_cast<int32_t>(piece_buf.size()), 0, false);
+            }
+            if (n_bytes == 0) {
+                int32_t sp_bytes = llama_token_to_piece(g_llm.vocab, tok, piece_buf.data(), static_cast<int32_t>(piece_buf.size()), 0, true);
+                if (sp_bytes < 0 && sp_bytes != std::numeric_limits<int32_t>::min()) {
+                    piece_buf.resize(static_cast<size_t>(-sp_bytes) + 1);
+                    sp_bytes = llama_token_to_piece(g_llm.vocab, tok, piece_buf.data(), static_cast<int32_t>(piece_buf.size()), 0, true);
+                }
+                if (sp_bytes > 0) {
+                    std::string sp(piece_buf.data(), static_cast<size_t>(sp_bytes));
+                    if (is_known_think_tag(sp, g_llm.last_thinking_start_tag, g_llm.last_thinking_end_tags)) {
+                        n_bytes = sp_bytes;
+                    }
+                }
+            }
+
+            bool hit_stop = false;
+            if (n_bytes > 0) {
+                if (max_stop_len > 0) {
+                    // A4: Hold back potential partial stop-string suffix so fragments never leak
+                    pending_stop_buf.append(piece_buf.data(), static_cast<size_t>(n_bytes));
+                    size_t earliest_stop = std::string::npos;
+                    for (const auto& s : g_llm.last_additional_stops) {
+                        if (s.empty()) continue;
+                        size_t pos = pending_stop_buf.find(s);
+                        if (pos != std::string::npos && pos < earliest_stop) {
+                            earliest_stop = pos;
+                        }
+                    }
+                    if (earliest_stop != std::string::npos) {
+                        if (earliest_stop > 0) {
+                            push_bytes(pending_stop_buf.data(), earliest_stop, generated);
+                        }
+                        pending_stop_buf.clear();
+                        hit_stop = true;
+                    } else {
+                        const size_t hold = max_stop_len - 1;
+                        if (pending_stop_buf.size() > hold) {
+                            const size_t safe_len = utf8_safe_prefix_len(pending_stop_buf, pending_stop_buf.size() - hold);
+                            if (safe_len > 0) {
+                                if (!push_bytes(pending_stop_buf.data(), safe_len, generated)) break;
+                                pending_stop_buf.erase(0, safe_len);
                             }
                         }
                     }
-                }
-            }
-        }
-
-        if (!vision_kv_reused) {
-            llama_memory_clear(llama_get_memory(g_llm.ctx), true);
-            g_llm.cached_tokens.clear();
-            g_llm.checkpoints.clear();
-            clear_vision_cache_locked();
-
-            std::vector<mtmd_bitmap*> bitmaps;
-            auto init_opt = mtmd_helper_init_opt_default();
-            uint32_t first_w = 0, first_h = 0;
-
-            jsize rgb_count = jimage_rgbs ? env->GetArrayLength(jimage_rgbs) : 0;
-            std::vector<jint> widths(static_cast<size_t>(rgb_count), 0);
-            std::vector<jint> heights(static_cast<size_t>(rgb_count), 0);
-            if (rgb_count > 0 && jimage_widths && jimage_heights) {
-                jsize wn = std::min(rgb_count, env->GetArrayLength(jimage_widths));
-                jsize hn = std::min(rgb_count, env->GetArrayLength(jimage_heights));
-                if (wn > 0) env->GetIntArrayRegion(jimage_widths, 0, wn, widths.data());
-                if (hn > 0) env->GetIntArrayRegion(jimage_heights, 0, hn, heights.data());
-            }
-
-            for (size_t idx = 0; idx < image_paths.size(); ++idx) {
-                mtmd_bitmap* bmp = nullptr;
-                if (static_cast<jsize>(idx) < rgb_count && jimage_rgbs) {
-                    jobject buf_obj = env->GetObjectArrayElement(jimage_rgbs, static_cast<jsize>(idx));
-                    if (buf_obj) {
-                        const uint32_t w = widths[idx] > 0 ? static_cast<uint32_t>(widths[idx]) : 0;
-                        const uint32_t h = heights[idx] > 0 ? static_cast<uint32_t>(heights[idx]) : 0;
-                        void* ptr = env->GetDirectBufferAddress(buf_obj);
-                        jlong cap = env->GetDirectBufferCapacity(buf_obj);
-                        const jlong needed_bytes = static_cast<jlong>(w) * static_cast<jlong>(h) * 3LL;
-                        if (ptr && w > 0 && h > 0 && cap >= needed_bytes) {
-                            bmp = mtmd_bitmap_init(w, h, static_cast<const unsigned char*>(ptr));
-                        }
-                        env->DeleteLocalRef(buf_obj);
-                    }
-                }
-                if (!bmp) {
-                    auto w = mtmd_helper_bitmap_init_from_file(g_llm.mtmd, image_paths[idx].c_str(), false, init_opt);
-                    bmp = w.bitmap;
-                }
-                if (bmp) {
-                    if (first_w == 0) {
-                        first_w = mtmd_bitmap_get_nx(bmp);
-                        first_h = mtmd_bitmap_get_ny(bmp);
-                    }
-                    bitmaps.push_back(bmp);
                 } else {
-                    LOGE("Failed to load vision bitmap for %s", image_paths[idx].c_str());
+                    if (!push_bytes(piece_buf.data(), static_cast<size_t>(n_bytes), generated)) break;
                 }
             }
+            if (hit_stop) break;
 
-            if (bitmaps.empty()) {
-                set_last_error("Failed to decode attached image into RGB bitmap.");
-                return -1.0f;
-            }
+            ++generated;
 
-            const std::string marker = mtmd_default_marker();
-            size_t marker_count = count_substring(prompt, marker);
-            if (marker_count != bitmaps.size()) {
-                LOGI("Reconciling vision markers: found %zu, bitmaps %zu", marker_count, bitmaps.size());
-                prompt = erase_all_substring(prompt, marker);
-                std::string injected;
-                for (size_t i = 0; i < bitmaps.size(); ++i) {
-                    injected += marker;
-                    injected += "\n";
+            // Skip wasted final forward pass when the token budget is already reached
+            if (step + 1 >= limit) break;
+
+            if (decode_tokens_seq0(g_llm.ctx, &tok, 1) != 0) {
+                if (is_stopped(gen_id)) break;
+                set_last_error("llama_decode failed at step " + std::to_string(step));
+                LOGE("llama_decode failed at step %d", step);
+                if (generated <= 1) {
+                    flush_jni();
+                    llama_sampler_free(smpl);
+                    return finish_early(-1.0f);
                 }
-                prompt = injected + prompt;
-                marker_count = count_substring(prompt, marker);
+                break;
             }
-
-            bool vision_add_special = false;
-            if (llama_vocab_get_add_bos(g_llm.vocab)) {
-                const llama_token bos_tok = llama_vocab_bos(g_llm.vocab);
-                const char* bos_txt = (bos_tok != LLAMA_TOKEN_NULL) ? llama_vocab_get_text(g_llm.vocab, bos_tok) : nullptr;
-                const bool starts_with_bos = (bos_txt != nullptr && bos_txt[0] != '\0' &&
-                                              prompt.compare(0, std::strlen(bos_txt), bos_txt) == 0);
-                vision_add_special = !starts_with_bos;
+            if (!used_vision) {
+                g_llm.cached_tokens.push_back(tok);
             }
-            mtmd_input_text inp{};
-            inp.text = prompt.c_str();
-            inp.text_len = prompt.size();
-            inp.add_special = vision_add_special;
-            inp.parse_special = true;
-
-            mtmd_input_chunks* chunks = mtmd_input_chunks_init();
-            int32_t tok_rc = mtmd_tokenize(g_llm.mtmd, chunks, &inp, bitmaps.data(), bitmaps.size());
-            int32_t eval_rc = -1;
-            if (tok_rc == 0) {
-                eval_rc = mtmd_helper_eval_chunks(g_llm.mtmd, g_llm.ctx, chunks, 0, 0, g_llm.n_ubatch, true, &n_past);
-            }
-            mtmd_input_chunks_free(chunks);
-            for (auto* b : bitmaps) mtmd_bitmap_free(b);
-
-            if (is_stopped(gen_id)) return 0.0f;
-            if (tok_rc != 0) {
-                set_last_error("Vision tokenize failed (rc=" + std::to_string(tok_rc) +
-                               ", markers=" + std::to_string(marker_count) +
-                               ", bitmaps=" + std::to_string(bitmaps.size()) +
-                               ", img=" + std::to_string(first_w) + "x" + std::to_string(first_h) + ").");
-                LOGE("Vision tokenize failed rc=%d", tok_rc);
-                return -1.0f;
-            }
-            if (eval_rc != 0) {
-                set_last_error("Vision eval failed (rc=" + std::to_string(eval_rc) +
-                               ", n_ctx=" + std::to_string(g_llm.n_ctx) +
-                               "). Try enabling KV Cache Q8_0 in Models and reloading.");
-                LOGE("Vision eval failed rc=%d", eval_rc);
-                return -1.0f;
-            }
-            evaluated_prompt_tokens = static_cast<size_t>(std::max<llama_pos>(0, n_past));
-            g_llm.cached_vision_paths = image_paths;
-            g_llm.cached_vision_prompt_prefix = prompt;
-            g_llm.cached_vision_n_past = n_past;
         }
-    } else {
-        // --- Text-only prefill with KV prefix reuse + D7 checkpoint fallback ---
+
+        // Flush any remaining held-back non-matching tail bytes
+        if (!pending_stop_buf.empty()) {
+            jni_buf.insert(jni_buf.end(),
+                           reinterpret_cast<const uint8_t*>(pending_stop_buf.data()),
+                           reinterpret_cast<const uint8_t*>(pending_stop_buf.data()) + pending_stop_buf.size());
+            pending_stop_buf.clear();
+        }
+        flush_jni();
+        llama_sampler_free(smpl);
+
+        // D7: Save a turn-boundary checkpoint for hybrid/recurrent models
+        if (!used_vision && g_llm.is_hybrid_or_recurrent && !is_stopped(gen_id) && !g_llm.cached_tokens.empty()) {
+            save_checkpoint_locked(g_llm.cached_tokens);
+        }
+
+        const double decode_secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        const float decode_tps = (generated > 0 && decode_secs > 0.001) ? static_cast<float>(generated / decode_secs) : 0.0f;
+        const float prefill_tps = (evaluated_prompt_tokens > 0 && prefill_secs > 0.001)
+            ? static_cast<float>(evaluated_prompt_tokens / prefill_secs)
+            : 0.0f;
+
+        {
+            std::lock_guard<std::mutex> mlk(g_llm.meta_mtx);
+            g_llm.meta_last_metrics = LastMetrics{
+                static_cast<float>(ttft_ms),
+                prefill_tps,
+                decode_tps,
+                static_cast<float>(reused_tokens),
+                static_cast<float>(used_vision ? (reused_tokens + evaluated_prompt_tokens) : prompt_tokens.size()),
+                static_cast<float>(generated)
+            };
+        }
+
+        LOGI("Bench: TTFT=%.0fms pp=%.1f tok/s (%zu eval, %zu reused) tg=%.1f tok/s (%d gen)",
+             ttft_ms, prefill_tps, evaluated_prompt_tokens, reused_tokens, decode_tps, generated);
+
+        return finish_early(decode_tps);
+    } catch (const std::bad_alloc&) {
+        g_llm.cached_tokens.clear();
         clear_vision_cache_locked();
-        const std::string marker = mtmd_default_marker();
-        if (prompt.find(marker) != std::string::npos) {
-            prompt = erase_all_substring(prompt, marker);
-        }
-
-        const int n_est = -llama_tokenize(g_llm.vocab, prompt.c_str(), static_cast<int32_t>(prompt.size()), nullptr, 0, false, true);
-        if (n_est <= 0) {
-            set_last_error("Prompt tokenization failed.");
-            return -1.0f;
-        }
-
-        prompt_tokens.resize(static_cast<size_t>(n_est));
-        const int n_tok = llama_tokenize(g_llm.vocab, prompt.c_str(), static_cast<int32_t>(prompt.size()),
-                                         prompt_tokens.data(), static_cast<int32_t>(prompt_tokens.size()), false, true);
-        if (n_tok <= 0) {
-            set_last_error("Prompt tokenization returned empty tokens.");
-            return -1.0f;
-        }
-        prompt_tokens.resize(static_cast<size_t>(n_tok));
-        if (llama_vocab_get_add_bos(g_llm.vocab)) {
-            const llama_token bos_tok = llama_vocab_bos(g_llm.vocab);
-            if (bos_tok != LLAMA_TOKEN_NULL && !prompt_tokens.empty() && prompt_tokens[0] != bos_tok) {
-                prompt_tokens.insert(prompt_tokens.begin(), bos_tok);
-            }
-        }
-
-        // D6 safety net: Kotlin already drops whole old turns; only clamp if a single turn exceeds n_ctx
-        const int max_prompt = std::max(128, g_llm.n_ctx - 128);
-        if (static_cast<int>(prompt_tokens.size()) > max_prompt) {
-            prompt_tokens.resize(static_cast<size_t>(max_prompt));
-        }
-
-        size_t common = 0;
-        const size_t lim = std::min(g_llm.cached_tokens.size(), prompt_tokens.size());
-        while (common < lim && g_llm.cached_tokens[common] == prompt_tokens[common]) {
-            ++common;
-        }
-        if (common == prompt_tokens.size() && common > 0) {
-            --common;
-        }
-
-        llama_memory_t mem = llama_get_memory(g_llm.ctx);
-        if (common == 0) {
-            // Try checkpoint restore even if active cached_tokens diverged
-            common = try_restore_checkpoint_locked(prompt_tokens);
-            if (common == 0) {
-                llama_memory_clear(mem, false);
-            }
-        } else if (!llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(common), -1)) {
-            LOGI("KV partial seq_rm rejected (hybrid/recurrent); trying checkpoint restore");
-            common = try_restore_checkpoint_locked(prompt_tokens);
-            if (common == 0) {
-                llama_memory_clear(mem, false);
-            }
-        }
-        reused_tokens = common;
-        evaluated_prompt_tokens = prompt_tokens.size() - common;
-
-        const bool use_gen_pool_for_prefill = (evaluated_prompt_tokens <= 64 && g_llm.tp_gen != nullptr);
-        if (use_gen_pool_for_prefill) {
-            llama_synchronize(g_llm.ctx);
-            llama_attach_threadpool(g_llm.ctx, g_llm.tp_gen, g_llm.tp_gen);
-        } else if (g_llm.tp_gen && g_llm.tp_batch) {
-            llama_synchronize(g_llm.ctx);
-            llama_attach_threadpool(g_llm.ctx, g_llm.tp_gen, g_llm.tp_batch);
-        }
-
-        const int n_batch = 512;
-        for (size_t i = common; i < prompt_tokens.size(); i += n_batch) {
-            if (is_stopped(gen_id)) {
-                if (use_gen_pool_for_prefill && g_llm.tp_gen && g_llm.tp_batch) {
-                    llama_attach_threadpool(g_llm.ctx, g_llm.tp_gen, g_llm.tp_batch);
-                }
-                return 0.0f;
-            }
-            const int chunk = static_cast<int>(std::min<size_t>(n_batch, prompt_tokens.size() - i));
-            if (decode_tokens_seq0(g_llm.ctx, prompt_tokens.data() + i, chunk) != 0) {
-                if (is_stopped(gen_id)) return 0.0f;
-                set_last_error("Prefill decode failed (context may be full).");
-                LOGE("llama_decode prefill failed at offset %zu", i);
-                if (use_gen_pool_for_prefill && g_llm.tp_gen && g_llm.tp_batch) {
-                    llama_attach_threadpool(g_llm.ctx, g_llm.tp_gen, g_llm.tp_batch);
-                }
-                g_llm.cached_tokens.clear();
-                return -1.0f;
-            }
-        }
-        if (use_gen_pool_for_prefill && g_llm.tp_gen && g_llm.tp_batch) {
-            llama_synchronize(g_llm.ctx);
-            llama_attach_threadpool(g_llm.ctx, g_llm.tp_gen, g_llm.tp_batch);
-        }
-        g_llm.cached_tokens = prompt_tokens;
-        n_past = static_cast<llama_pos>(prompt_tokens.size());
+        set_last_error("Out of memory during inference (try lowering Context Length or enabling Q8_0 KV).");
+        LOGE("std::bad_alloc in nativeLlmGenerateUtf8");
+        return finish_early(-1.0f);
+    } catch (const std::exception& e) {
+        g_llm.cached_tokens.clear();
+        clear_vision_cache_locked();
+        set_last_error(std::string("Native inference error: ") + e.what());
+        LOGE("Exception in nativeLlmGenerateUtf8: %s", e.what());
+        return finish_early(-1.0f);
     }
-
-    const auto t_prefill_done = std::chrono::steady_clock::now();
-    const double prefill_secs = std::chrono::duration<double>(t_prefill_done - t_start).count();
-
-    // --- Sampler chain (+ optional A5 Reasoning Budget) ---
-    llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
-    sparams.no_perf = true;
-    llama_sampler* smpl = llama_sampler_chain_init(sparams);
-
-    if (reasoning_budget > 0 && enable_thinking && g_llm.supports_thinking && !g_llm.last_thinking_end_tags.empty()) {
-        std::vector<llama_tokens> start_seqs;
-        std::vector<llama_tokens> end_seqs;
-        auto tokenize_tag = [&](const std::string& tag) -> llama_tokens {
-            llama_tokens toks;
-            if (tag.empty()) return toks;
-            int n = -llama_tokenize(g_llm.vocab, tag.c_str(), static_cast<int32_t>(tag.size()), nullptr, 0, false, true);
-            if (n > 0) {
-                toks.resize(static_cast<size_t>(n));
-                int w = llama_tokenize(g_llm.vocab, tag.c_str(), static_cast<int32_t>(tag.size()), toks.data(), n, false, true);
-                if (w > 0) toks.resize(static_cast<size_t>(w));
-                else toks.clear();
-            }
-            return toks;
-        };
-        if (!g_llm.last_thinking_start_tag.empty()) {
-            auto st = tokenize_tag(g_llm.last_thinking_start_tag);
-            if (!st.empty()) start_seqs.push_back(std::move(st));
-        }
-        for (const auto& et : g_llm.last_thinking_end_tags) {
-            auto toks = tokenize_tag(et);
-            if (!toks.empty()) end_seqs.push_back(std::move(toks));
-        }
-        if (!end_seqs.empty()) {
-            bool prompt_opened = false;
-            {
-                std::lock_guard<std::mutex> mlk(g_llm.meta_mtx);
-                prompt_opened = g_llm.meta_last_prompt_opened_think;
-            }
-            llama_tokens forced = end_seqs.front();
-            auto init_state = prompt_opened ? REASONING_BUDGET_COUNTING : REASONING_BUDGET_IDLE;
-            llama_sampler* rb = common_reasoning_budget_init(
-                g_llm.vocab, start_seqs, end_seqs, forced, reasoning_budget, init_state
-            );
-            if (rb) {
-                llama_sampler_chain_add(smpl, rb);
-            }
-        }
-    }
-
-    if (repeat_penalty > 1.001f) {
-        llama_sampler_chain_add(
-            smpl,
-            llama_sampler_init_penalties(
-                llama_vocab_n_tokens(g_llm.vocab),
-                64,
-                repeat_penalty,
-                0.0f,
-                0.0f
-            )
-        );
-        const size_t start = prompt_tokens.size() > 64 ? prompt_tokens.size() - 64 : 0;
-        for (size_t i = start; i < prompt_tokens.size(); ++i) {
-            llama_sampler_accept(smpl, prompt_tokens[i]);
-        }
-    }
-    if (temp > 0.0f) {
-        if (top_k > 0) {
-            llama_sampler_chain_add(smpl, llama_sampler_init_top_k(top_k));
-        }
-        llama_sampler_chain_add(smpl, llama_sampler_init_min_p(0.05f, 1));
-        if (top_p > 0.0f && top_p < 1.0f) {
-            llama_sampler_chain_add(smpl, llama_sampler_init_top_p(top_p, 1));
-        }
-        llama_sampler_chain_add(smpl, llama_sampler_init_temp(temp));
-        llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
-    } else {
-        llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
-    }
-
-    std::vector<char> piece_buf(256);
-    std::vector<uint8_t> jni_buf;
-    jni_buf.reserve(256);
-    std::string pending_stop_buf; // A4: Holdback buffer for stop strings
-    size_t max_stop_len = 0;
-    for (const auto& s : g_llm.last_additional_stops) {
-        max_stop_len = std::max(max_stop_len, s.size());
-    }
-    int buffered_tokens = 0;
-    auto last_flush = std::chrono::steady_clock::now();
-
-    auto flush_jni = [&]() -> bool {
-        if (jni_buf.empty()) return true;
-        jbyteArray arr = env->NewByteArray(static_cast<jsize>(jni_buf.size()));
-        if (!arr) {
-            jni_buf.clear();
-            buffered_tokens = 0;
-            return false;
-        }
-        env->SetByteArrayRegion(arr, 0, static_cast<jsize>(jni_buf.size()),
-                                reinterpret_cast<const jbyte*>(jni_buf.data()));
-        env->CallVoidMethod(callback, on_token, arr);
-        env->DeleteLocalRef(arr);
-        jni_buf.clear();
-        buffered_tokens = 0;
-        last_flush = std::chrono::steady_clock::now();
-        if (env->ExceptionCheck()) {
-            env->ExceptionClear();
-            return false;
-        }
-        return true;
-    };
-
-    auto push_bytes = [&](const char* data, size_t len, int generated_so_far) -> bool {
-        if (len == 0) return true;
-        jni_buf.insert(jni_buf.end(),
-                       reinterpret_cast<const uint8_t*>(data),
-                       reinterpret_cast<const uint8_t*>(data) + len);
-        ++buffered_tokens;
-        const auto now = std::chrono::steady_clock::now();
-        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_flush).count();
-        if (generated_so_far == 0 || buffered_tokens >= 4 || elapsed_ms >= 32 || jni_buf.size() >= 256) {
-            return flush_jni();
-        }
-        return true;
-    };
-
-    int generated = 0;
-    double ttft_ms = 0.0;
-    const auto t0 = std::chrono::steady_clock::now();
-    const int limit = std::clamp<int>(max_tokens, 1, std::max(1, g_llm.n_ctx - static_cast<int>(n_past) - 4));
-
-    for (int step = 0; step < limit; ++step) {
-        if (is_stopped(gen_id)) break;
-
-        llama_token tok = llama_sampler_sample(smpl, g_llm.ctx, -1);
-        if (llama_vocab_is_eog(g_llm.vocab, tok)) {
-            if (generated == 0) {
-                LOGI("Immediate EOG token=%d at n_past=%d (used_vision=%d)",
-                     static_cast<int>(tok), static_cast<int>(n_past), used_vision ? 1 : 0);
-            }
-            break;
-        }
-
-        if (generated == 0) {
-            ttft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
-        }
-
-        // A5: Preserve reasoning tags even if the model defines them as special tokens
-        int32_t n_bytes = llama_token_to_piece(g_llm.vocab, tok, piece_buf.data(), static_cast<int32_t>(piece_buf.size()), 0, false);
-        if (n_bytes < 0) {
-            piece_buf.resize(static_cast<size_t>(-n_bytes) + 1);
-            n_bytes = llama_token_to_piece(g_llm.vocab, tok, piece_buf.data(), static_cast<int32_t>(piece_buf.size()), 0, false);
-        }
-        if (n_bytes == 0) {
-            int32_t sp_bytes = llama_token_to_piece(g_llm.vocab, tok, piece_buf.data(), static_cast<int32_t>(piece_buf.size()), 0, true);
-            if (sp_bytes < 0) {
-                piece_buf.resize(static_cast<size_t>(-sp_bytes) + 1);
-                sp_bytes = llama_token_to_piece(g_llm.vocab, tok, piece_buf.data(), static_cast<int32_t>(piece_buf.size()), 0, true);
-            }
-            if (sp_bytes > 0) {
-                std::string sp(piece_buf.data(), static_cast<size_t>(sp_bytes));
-                if (is_known_think_tag(sp, g_llm.last_thinking_start_tag, g_llm.last_thinking_end_tags)) {
-                    n_bytes = sp_bytes;
-                }
-            }
-        }
-
-        bool hit_stop = false;
-        if (n_bytes > 0) {
-            if (max_stop_len > 0) {
-                // A4: Hold back potential partial stop-string suffix so fragments never leak
-                pending_stop_buf.append(piece_buf.data(), static_cast<size_t>(n_bytes));
-                size_t earliest_stop = std::string::npos;
-                for (const auto& s : g_llm.last_additional_stops) {
-                    if (s.empty()) continue;
-                    size_t pos = pending_stop_buf.find(s);
-                    if (pos != std::string::npos && pos < earliest_stop) {
-                        earliest_stop = pos;
-                    }
-                }
-                if (earliest_stop != std::string::npos) {
-                    if (earliest_stop > 0) {
-                        push_bytes(pending_stop_buf.data(), earliest_stop, generated);
-                    }
-                    pending_stop_buf.clear();
-                    hit_stop = true;
-                } else {
-                    const size_t hold = max_stop_len - 1;
-                    if (pending_stop_buf.size() > hold) {
-                        const size_t safe_len = pending_stop_buf.size() - hold;
-                        if (!push_bytes(pending_stop_buf.data(), safe_len, generated)) break;
-                        pending_stop_buf.erase(0, safe_len);
-                    }
-                }
-            } else {
-                if (!push_bytes(piece_buf.data(), static_cast<size_t>(n_bytes), generated)) break;
-            }
-        }
-        if (hit_stop) break;
-
-        if (decode_tokens_seq0(g_llm.ctx, &tok, 1) != 0) {
-            if (is_stopped(gen_id)) break;
-            set_last_error("llama_decode failed at step " + std::to_string(step));
-            LOGE("llama_decode failed at step %d", step);
-            if (generated == 0) {
-                flush_jni();
-                llama_sampler_free(smpl);
-                return -1.0f;
-            }
-            break;
-        }
-        if (!used_vision) {
-            g_llm.cached_tokens.push_back(tok);
-        }
-        ++generated;
-    }
-
-    // Flush any remaining held-back non-matching tail bytes
-    if (!pending_stop_buf.empty()) {
-        jni_buf.insert(jni_buf.end(),
-                       reinterpret_cast<const uint8_t*>(pending_stop_buf.data()),
-                       reinterpret_cast<const uint8_t*>(pending_stop_buf.data()) + pending_stop_buf.size());
-        pending_stop_buf.clear();
-    }
-    flush_jni();
-    llama_sampler_free(smpl);
-
-    // D7: Save a turn-boundary checkpoint for hybrid/recurrent models
-    if (!used_vision && g_llm.is_hybrid_or_recurrent && !is_stopped(gen_id) && !g_llm.cached_tokens.empty()) {
-        save_checkpoint_locked(g_llm.cached_tokens);
-    }
-
-    const double decode_secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    const float decode_tps = (generated > 0 && decode_secs > 0.001) ? static_cast<float>(generated / decode_secs) : 0.0f;
-    const float prefill_tps = (evaluated_prompt_tokens > 0 && prefill_secs > 0.001)
-        ? static_cast<float>(evaluated_prompt_tokens / prefill_secs)
-        : 0.0f;
-
-    {
-        std::lock_guard<std::mutex> mlk(g_llm.meta_mtx);
-        g_llm.meta_last_metrics = LastMetrics{
-            static_cast<float>(ttft_ms),
-            prefill_tps,
-            decode_tps,
-            static_cast<float>(reused_tokens),
-            static_cast<float>(used_vision ? (reused_tokens + evaluated_prompt_tokens) : prompt_tokens.size()),
-            static_cast<float>(generated)
-        };
-    }
-
-    LOGI("Bench: TTFT=%.0fms pp=%.1f tok/s (%zu eval, %zu reused) tg=%.1f tok/s (%d gen)",
-         ttft_ms, prefill_tps, evaluated_prompt_tokens, reused_tokens, decode_tps, generated);
-
-    if (g_llm.unload_requested.load(std::memory_order_acquire)) {
-        llm_free_locked();
-    }
-
-    return decode_tps;
 }
 
 } // extern "C"

@@ -2,11 +2,12 @@ package com.akhm.app.ui.models
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -17,10 +18,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -47,6 +46,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -56,6 +57,7 @@ import com.akhm.app.data.models.InferenceSettings
 import com.akhm.app.data.models.LocalModel
 import com.akhm.app.data.models.RamFitLabel
 import com.akhm.app.data.models.ThinkingCapability
+import com.akhm.app.ui.theme.KhanIcons
 import com.akhm.app.util.AkhmValidators
 import kotlin.math.roundToInt
 
@@ -101,7 +103,12 @@ fun ModelsTab(
     ) {
         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
             Column(modifier = Modifier.padding(14.dp)) {
-                Text(stringResource(R.string.label_memory_usage), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                Text(
+                    stringResource(R.string.label_memory_usage),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.semantics { heading() }
+                )
                 Spacer(Modifier.height(4.dp))
                 Text("${deviceHealth.availRamMb} MB free of ${deviceHealth.totalRamMb} MB total • Library disk: $totalDiskMb MB", style = MaterialTheme.typography.bodySmall)
                 Spacer(Modifier.height(6.dp))
@@ -195,14 +202,19 @@ fun ModelsTab(
         }
 
         OutlinedButton(onClick = onOpenModelHub, modifier = Modifier.fillMaxWidth()) {
-            Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+            Icon(KhanIcons.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(8.dp))
             Text(stringResource(R.string.menu_model_hub))
         }
 
         if (llmLoading) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
 
-        Text("${stringResource(R.string.label_model_library)} (${models.size})", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        Text(
+            "${stringResource(R.string.label_model_library)} (${models.size})",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.semantics { heading() }
+        )
         if (models.isEmpty()) {
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
                 Text(
@@ -276,13 +288,16 @@ fun ModelsTab(
                             Surface(
                                 color = MaterialTheme.colorScheme.surfaceVariant,
                                 shape = RoundedCornerShape(8.dp),
-                                modifier = Modifier.fillMaxWidth().clickable { showPairMenu = true }
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .clickable { showPairMenu = true }
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Icon(Icons.Default.Visibility, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
+                                    Icon(KhanIcons.Visibility, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
                                     Spacer(Modifier.width(6.dp))
                                     Text(
                                         text = when {
@@ -323,7 +338,12 @@ fun ModelsTab(
         }
 
         HorizontalDivider()
-        Text(stringResource(R.string.label_inference_settings), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        Text(
+            stringResource(R.string.label_inference_settings),
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.semantics { heading() }
+        )
         LabeledSlider("Temperature", settings.temp, 0.0f..1.5f) { onSettingsChange(settings.copy(temp = it)) }
         LabeledSlider("Top-P", settings.topP, 0.1f..1.0f) { onSettingsChange(settings.copy(topP = it)) }
         LabeledSlider("Top-K", settings.topK.toFloat(), 0f..100f, intFmt = true) { onSettingsChange(settings.copy(topK = it.roundToInt())) }
@@ -337,7 +357,12 @@ fun ModelsTab(
         ) { onSettingsChange(settings.copy(reasoningBudget = (it.roundToInt() / 64) * 64)) }
 
         HorizontalDivider()
-        Text(stringResource(R.string.label_model_configuration), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        Text(
+            stringResource(R.string.label_model_configuration),
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.semantics { heading() }
+        )
         Text("Changes below require reloading the Active Model.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         LabeledSlider(stringResource(R.string.label_context_length), settings.nCtx.toFloat(), 1024f..8192f, intFmt = true) {
             onSettingsChange(settings.copy(nCtx = (it.roundToInt() / 512) * 512))
@@ -356,7 +381,12 @@ fun ModelsTab(
         }
 
         HorizontalDivider()
-        Text(stringResource(R.string.label_performance_settings), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        Text(
+            stringResource(R.string.label_performance_settings),
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.semantics { heading() }
+        )
         LabeledSlider(
             label = if (settings.expGenThreads == 0) "${stringResource(R.string.label_cpu_threads)} Decode (Auto)" else "${stringResource(R.string.label_cpu_threads)} Decode (${settings.expGenThreads})",
             value = settings.expGenThreads.toFloat(),

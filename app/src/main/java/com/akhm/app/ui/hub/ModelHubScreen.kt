@@ -1,7 +1,5 @@
 package com.akhm.app.ui.hub
 
-import android.content.Intent
-import android.net.Uri
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -12,20 +10,22 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -41,14 +41,15 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
-import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -61,6 +62,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -76,6 +79,8 @@ import com.akhm.app.hub.HfModelSummary
 import com.akhm.app.hub.HfRepoDetail
 import com.akhm.app.hub.HfTokenStore
 import com.akhm.app.hub.ModelDownloadManager
+import com.akhm.app.ui.onboarding.openExternalUrl
+import com.akhm.app.ui.theme.KhanIcons
 import com.akhm.app.util.AkhmValidators
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -97,6 +102,7 @@ fun ModelHubDialog(
     var hubTab by remember { mutableIntStateOf(0) } // 0 = Browse, 1 = Downloads
     var query by remember { mutableStateOf("Qwen3") }
     var searching by remember { mutableStateOf(false) }
+    var hasSearched by remember { mutableStateOf(false) }
     var searchError by remember { mutableStateOf<String?>(null) }
     var searchResults by remember { mutableStateOf<List<HfModelSummary>>(emptyList()) }
 
@@ -106,14 +112,21 @@ fun ModelHubDialog(
     var repoError by remember { mutableStateOf<String?>(null) }
 
     var showTokenDialog by remember { mutableStateOf(false) }
-    var hasToken by remember { mutableStateOf(HfTokenStore.hasToken(context)) }
+    var hasToken by remember { mutableStateOf(false) }
     var pendingMeteredDownload by remember { mutableStateOf<Triple<HfRepoDetail, HfDownloadableItem, Boolean>?>(null) }
 
     val jobs by ModelDownloadManager.jobs.collectAsState()
     val speeds by ModelDownloadManager.speeds.collectAsState()
 
-    LaunchedEffect(Unit) {
+    DisposableEffect(Unit) {
         ModelDownloadManager.setOnModelRegistered(onModelsChanged)
+        onDispose {
+            ModelDownloadManager.setOnModelRegistered(null)
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        hasToken = withContext(Dispatchers.IO) { HfTokenStore.hasToken(context) }
         ModelDownloadManager.refreshFromDb(context)
     }
 
@@ -125,6 +138,7 @@ fun ModelHubDialog(
                 val tok = withContext(Dispatchers.IO) { HfTokenStore.loadToken(context) }
                 val res = withContext(Dispatchers.IO) { api.searchGgufModels(q, limit = 30, token = tok) }
                 searchResults = res
+                hasSearched = true
             } catch (e: Exception) {
                 searchError = e.message ?: "Unable to reach Hugging Face."
             } finally {
@@ -207,7 +221,7 @@ fun ModelHubDialog(
                         actions = {
                             IconButton(onClick = { showTokenDialog = true }) {
                                 Icon(
-                                    Icons.Default.Key,
+                                    KhanIcons.Key,
                                     contentDescription = "Hugging Face token",
                                     tint = if (hasToken) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -220,6 +234,7 @@ fun ModelHubDialog(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(innerPadding)
+                        .imePadding()
                 ) {
                     val activeCount = jobs.count { it.status == "RUNNING" || it.status == "QUEUED" || it.status == "PAUSED" }
                     PrimaryTabRow(selectedTabIndex = hubTab) {
@@ -245,9 +260,7 @@ fun ModelHubDialog(
                                 availRamMb = availRamMb,
                                 lowMemThresholdMb = lowMemThresholdMb,
                                 onOpenInBrowser = { url ->
-                                    runCatching {
-                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                                    }.onFailure { onMessage("No browser available to open $url") }
+                                    openExternalUrl(context, url, onMessage)
                                 },
                                 onOpenTokenDialog = { showTokenDialog = true },
                                 onDownload = { item, withMmproj -> requestDownload(selectedRepo!!, item, withMmproj) }
@@ -258,6 +271,7 @@ fun ModelHubDialog(
                                 onQueryChange = { query = it },
                                 onSearch = { runSearch(query) },
                                 searching = searching,
+                                hasSearched = hasSearched,
                                 error = searchError,
                                 results = searchResults,
                                 onSelectRepo = { openRepo(it.repoId) }
@@ -282,22 +296,29 @@ fun ModelHubDialog(
         HfTokenDialog(
             hasToken = hasToken,
             onSave = { token ->
-                val ok = HfTokenStore.saveToken(context, token)
-                hasToken = HfTokenStore.hasToken(context)
                 showTokenDialog = false
-                onMessage(if (ok) "Hugging Face token saved securely." else "Could not save token.")
+                scope.launch {
+                    val (ok, present) = withContext(Dispatchers.IO) {
+                        val saved = HfTokenStore.saveToken(context, token)
+                        saved to HfTokenStore.hasToken(context)
+                    }
+                    hasToken = present
+                    onMessage(if (ok) "Hugging Face token saved securely." else "Could not save token.")
+                }
             },
             onClear = {
-                HfTokenStore.clearToken(context)
-                hasToken = false
                 showTokenDialog = false
-                onMessage("Hugging Face token cleared.")
+                scope.launch {
+                    withContext(Dispatchers.IO) { HfTokenStore.clearToken(context) }
+                    hasToken = false
+                    onMessage("Hugging Face token cleared.")
+                }
             },
             onDismiss = { showTokenDialog = false }
         )
     }
 
-    pendingMeteredDownload?.let { (repo, item, includeMmproj) ->
+    pendingMeteredDownload?.let { (_, item, includeMmproj) ->
         val totalMb = (item.totalSizeBytes + if (includeMmproj) (item.suggestedMmproj?.sizeBytes ?: 0L) else 0L) / (1024L * 1024L)
         AlertDialog(
             onDismissRequest = { pendingMeteredDownload = null },
@@ -325,6 +346,7 @@ private fun SearchModelsPane(
     onQueryChange: (String) -> Unit,
     onSearch: () -> Unit,
     searching: Boolean,
+    hasSearched: Boolean,
     error: String?,
     results: List<HfModelSummary>,
     onSelectRepo: (HfModelSummary) -> Unit
@@ -341,7 +363,11 @@ private fun SearchModelsPane(
                 modifier = Modifier.weight(1f),
                 singleLine = true,
                 label = { Text("Search Hugging Face GGUF models") },
-                placeholder = { Text("e.g. Qwen3, Gemma, Llama, SmolLM") }
+                placeholder = { Text("e.g. Qwen3, Gemma, Llama, SmolLM") },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = {
+                    if (!searching && query.isNotBlank()) onSearch()
+                })
             )
             Button(onClick = onSearch, enabled = !searching && query.isNotBlank()) {
                 Icon(Icons.Default.Search, contentDescription = "Search")
@@ -364,6 +390,21 @@ private fun SearchModelsPane(
                     color = MaterialTheme.colorScheme.onErrorContainer,
                     style = MaterialTheme.typography.bodySmall,
                     modifier = Modifier.padding(10.dp)
+                )
+            }
+        }
+
+        if (!searching && hasSearched && results.isEmpty() && error.isNullOrBlank()) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text("No matching GGUF models found", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Try a broader search like Qwen3, Gemma, Llama, or SmolLM.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }
@@ -526,7 +567,7 @@ private fun RepoDetailPane(
                         }
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                             Button(onClick = { onDownload(item, includeMmproj) }) {
-                                Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Icon(KhanIcons.Download, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
                                 Text("Download", maxLines = 1, softWrap = false)
                             }
@@ -572,7 +613,17 @@ private fun DownloadsPane(
             val progress = if (job.expectedSize > 0L) {
                 (job.downloadedBytes.toFloat() / job.expectedSize.toFloat()).coerceIn(0f, 1f)
             } else 0f
+            val pct = (progress * 100f).toInt()
             val speed = speeds[job.id] ?: 0L
+            val statusLabel = when (job.status) {
+                "RUNNING" -> if (job.expectedSize > 0L) "Downloading ($pct%)" else "Downloading"
+                "PAUSED" -> if (job.expectedSize > 0L) "Paused ($pct%)" else "Paused"
+                "QUEUED" -> "Queued"
+                "COMPLETED" -> "Completed"
+                "FAILED" -> "Failed"
+                else -> job.status
+            }
+            val shaNote = if (job.expectedSha256.isBlank()) " • Unverified SHA" else ""
 
             Surface(
                 shape = RoundedCornerShape(12.dp),
@@ -583,7 +634,7 @@ private fun DownloadsPane(
                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(job.fileName, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
                     Text(
-                        text = "${job.repoId} • ${job.status}" +
+                        text = "${job.repoId} • $statusLabel$shaNote" +
                             if (speed > 0L) " • ${formatBytes(speed)}/s" else "",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -606,7 +657,7 @@ private fun DownloadsPane(
                         when (job.status) {
                             "RUNNING" -> {
                                 OutlinedButton(onClick = { onPause(job.id) }) {
-                                    Icon(Icons.Default.Pause, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Icon(KhanIcons.Pause, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(4.dp))
                                     Text("Pause", maxLines = 1, softWrap = false)
                                 }
@@ -651,7 +702,10 @@ private fun HfTokenDialog(
         onDismissRequest = onDismiss,
         title = { Text("Hugging Face Read Token") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 Text(
                     "Optional. Needed only for gated models after you accept their license on Hugging Face. Stored encrypted in Android Keystore and never logged.",
                     style = MaterialTheme.typography.bodySmall
@@ -669,6 +723,11 @@ private fun HfTokenDialog(
                     label = { Text("hf_...") },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Password,
+                        autoCorrectEnabled = false,
+                        imeAction = ImeAction.Done
+                    ),
                     modifier = Modifier.fillMaxWidth()
                 )
             }

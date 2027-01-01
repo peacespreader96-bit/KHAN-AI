@@ -7,11 +7,36 @@ fun interface TokenCallback {
 }
 
 object AkhmNative {
-    val llmAvailable: Boolean = try {
-        System.loadLibrary("akhm_llm")
-        true
-    } catch (_: UnsatisfiedLinkError) {
-        false
+    @Volatile
+    private var loadState: Int = 0 // 0 = unloaded, 1 = loaded, -1 = failed
+
+    val isLoaded: Boolean
+        get() = loadState == 1
+
+    /** Non-blocking status check safe to read from the UI thread (never triggers System.loadLibrary). */
+    val llmAvailable: Boolean
+        get() = loadState == 1
+
+    /**
+     * Loads libakhm_llm.so lazily on first inference call (expected to run on a background thread).
+     */
+    fun ensureLoaded(): Boolean {
+        val state = loadState
+        if (state != 0) return state == 1
+        return synchronized(this) {
+            if (loadState != 0) {
+                loadState == 1
+            } else {
+                try {
+                    System.loadLibrary("akhm_llm")
+                    loadState = 1
+                    true
+                } catch (_: UnsatisfiedLinkError) {
+                    loadState = -1
+                    false
+                }
+            }
+        }
     }
 
     external fun nativeLlmLoad(

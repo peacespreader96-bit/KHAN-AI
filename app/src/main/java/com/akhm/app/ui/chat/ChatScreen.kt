@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -33,23 +34,21 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
-import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -60,14 +59,17 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -83,10 +85,12 @@ import androidx.compose.ui.unit.dp
 import com.akhm.app.R
 import com.akhm.app.data.models.ChatAttachment
 import com.akhm.app.data.models.ChatMessage
+import com.akhm.app.ui.theme.KhanIcons
 import com.akhm.app.util.AkhmLogger
 import com.akhm.app.util.AkhmValidators
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -122,14 +126,17 @@ fun ChatTab(
     messages: List<ChatMessage>,
     generating: Boolean,
     llmLoading: Boolean,
+    hasActiveModel: Boolean,
     streamingFlow: StateFlow<String>,
+    inputTextFlow: StateFlow<String>,
     expectOpenThink: Boolean,
     thinkingActive: Boolean,
-    inputText: String,
     onInputChange: (String) -> Unit,
     attachments: List<ChatAttachment>,
     onRemoveAttachment: (ChatAttachment) -> Unit,
     onOpenAttach: () -> Unit,
+    onOpenModels: () -> Unit,
+    onOpenModelHub: () -> Unit,
     onSend: () -> Unit,
     onStop: () -> Unit,
     onCopy: (String) -> Unit,
@@ -138,6 +145,7 @@ fun ChatTab(
     onRegenerate: (ChatMessage) -> Unit
 ) {
     val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
     val isNearBottom by remember {
         derivedStateOf {
             val total = listState.layoutInfo.totalItemsCount
@@ -151,7 +159,7 @@ fun ChatTab(
 
     LaunchedEffect(messages.size, generating) {
         val total = listState.layoutInfo.totalItemsCount
-        if (total > 0 && isNearBottom) {
+        if (total > 0 && isNearBottom && !listState.isScrollInProgress) {
             listState.scrollToItem(total - 1, scrollOffset = 100_000)
         }
     }
@@ -160,61 +168,92 @@ fun ChatTab(
         if (llmLoading) {
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         }
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            if (messages.isEmpty() && !generating) {
-                item(key = "empty_card", contentType = "empty_card") {
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-                        modifier = Modifier.fillMaxWidth().padding(top = 24.dp)
-                    ) {
-                        Column(modifier = Modifier.padding(18.dp)) {
-                            Text(
-                                stringResource(R.string.chat_empty_title),
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Spacer(Modifier.height(6.dp))
-                            Text(
-                                stringResource(R.string.chat_empty_body),
-                                style = MaterialTheme.typography.bodyMedium
-                            )
-                        }
-                    }
-                }
-            }
-            items(
-                items = messages,
-                key = { it.id },
-                contentType = { it.role }
-            ) { msg ->
-                MessageBubble(
-                    msg = msg,
-                    onCopy = onCopy,
-                    onShare = onShare,
-                    onEdit = onEdit,
-                    onRegenerate = onRegenerate
-                )
-            }
-            if (generating) {
-                item(key = "streaming_bubble", contentType = "streaming") {
-                    StreamingAssistantBubble(
-                        streamingFlow = streamingFlow,
-                        expectOpenThink = expectOpenThink,
-                        thinkingActive = thinkingActive,
-                        onTextGrew = {
-                            if (isNearBottom) {
-                                val total = listState.layoutInfo.totalItemsCount
-                                if (total > 0) {
-                                    listState.scrollToItem(total - 1, scrollOffset = 100_000)
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (messages.isEmpty() && !generating) {
+                    item(key = "empty_card", contentType = "empty_card") {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                            modifier = Modifier.fillMaxWidth().padding(top = 24.dp)
+                        ) {
+                            Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text(
+                                    stringResource(R.string.chat_empty_title),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    stringResource(R.string.chat_empty_body),
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                                if (!hasActiveModel) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Button(onClick = onOpenModelHub) {
+                                            Text(stringResource(R.string.menu_model_hub), maxLines = 1, softWrap = false)
+                                        }
+                                        OutlinedButton(onClick = onOpenModels) {
+                                            Text(stringResource(R.string.tab_models), maxLines = 1, softWrap = false)
+                                        }
+                                    }
                                 }
                             }
                         }
+                    }
+                }
+                items(
+                    items = messages,
+                    key = { it.id },
+                    contentType = { it.role }
+                ) { msg ->
+                    MessageBubble(
+                        msg = msg,
+                        onCopy = onCopy,
+                        onShare = onShare,
+                        onEdit = onEdit,
+                        onRegenerate = onRegenerate
                     )
+                }
+                if (generating) {
+                    item(key = "streaming_bubble", contentType = "streaming") {
+                        StreamingAssistantBubble(
+                            streamingFlow = streamingFlow,
+                            expectOpenThink = expectOpenThink,
+                            thinkingActive = thinkingActive,
+                            onTextGrew = {
+                                if (isNearBottom && !listState.isScrollInProgress) {
+                                    val total = listState.layoutInfo.totalItemsCount
+                                    if (total > 0) {
+                                        listState.scrollToItem(total - 1, scrollOffset = 100_000)
+                                    }
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+
+            if (!isNearBottom && (messages.isNotEmpty() || generating)) {
+                SmallFloatingActionButton(
+                    onClick = {
+                        scope.launch {
+                            val total = listState.layoutInfo.totalItemsCount
+                            if (total > 0) {
+                                listState.animateScrollToItem(total - 1)
+                            }
+                        }
+                    },
+                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(12.dp)
+                ) {
+                    Icon(KhanIcons.ArrowDownward, contentDescription = "Jump to latest message")
                 }
             }
         }
@@ -239,16 +278,17 @@ fun ChatTab(
                                     modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(10.dp))
                                 )
                             }
-                            Surface(
-                                color = Color.Black.copy(alpha = 0.65f),
-                                shape = RoundedCornerShape(999.dp),
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .padding(2.dp)
-                                    .size(24.dp)
-                                    .clickable { onRemoveAttachment(att) }
+                            IconButton(
+                                onClick = { onRemoveAttachment(att) },
+                                modifier = Modifier.align(Alignment.TopEnd).size(36.dp)
                             ) {
-                                Icon(Icons.Default.Close, contentDescription = "Remove attachment", tint = Color.White, modifier = Modifier.padding(3.dp))
+                                Surface(
+                                    color = Color.Black.copy(alpha = 0.7f),
+                                    shape = RoundedCornerShape(999.dp),
+                                    modifier = Modifier.size(22.dp)
+                                ) {
+                                    Icon(Icons.Default.Close, contentDescription = "Remove attachment", tint = Color.White, modifier = Modifier.padding(3.dp))
+                                }
                             }
                         }
                     } else {
@@ -262,31 +302,74 @@ fun ChatTab(
             }
         }
 
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(onClick = onOpenAttach, enabled = !generating) {
-                Icon(Icons.Default.AttachFile, contentDescription = stringResource(R.string.cd_attach_file))
+        ChatComposer(
+            inputTextFlow = inputTextFlow,
+            hasAttachments = attachments.isNotEmpty(),
+            generating = generating,
+            onInputChange = onInputChange,
+            onOpenAttach = onOpenAttach,
+            onSend = onSend,
+            onStop = onStop
+        )
+    }
+}
+
+@Composable
+private fun ChatComposer(
+    inputTextFlow: StateFlow<String>,
+    hasAttachments: Boolean,
+    generating: Boolean,
+    onInputChange: (String) -> Unit,
+    onOpenAttach: () -> Unit,
+    onSend: () -> Unit,
+    onStop: () -> Unit
+) {
+    val inputText by inputTextFlow.collectAsState()
+    val haptics = LocalHapticFeedback.current
+    val canSend = inputText.isNotBlank() || hasAttachments
+
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        IconButton(onClick = onOpenAttach, enabled = !generating) {
+            Icon(KhanIcons.AttachFile, contentDescription = stringResource(R.string.cd_attach_file))
+        }
+        OutlinedTextField(
+            value = inputText,
+            onValueChange = onInputChange,
+            modifier = Modifier.weight(1f),
+            placeholder = { Text(stringResource(R.string.chat_input_placeholder)) },
+            maxLines = 4,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+            keyboardActions = KeyboardActions(onSend = {
+                if (!generating && canSend) {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onSend()
+                }
+            })
+        )
+        Spacer(Modifier.width(6.dp))
+        if (generating) {
+            IconButton(onClick = {
+                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                onStop()
+            }) {
+                Icon(KhanIcons.Stop, contentDescription = stringResource(R.string.cd_stop_generation), tint = MaterialTheme.colorScheme.error)
             }
-            OutlinedTextField(
-                value = inputText,
-                onValueChange = onInputChange,
-                modifier = Modifier.weight(1f),
-                placeholder = { Text(stringResource(R.string.chat_input_placeholder)) },
-                maxLines = 4,
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                keyboardActions = KeyboardActions(onSend = { if (!generating) onSend() })
-            )
-            Spacer(Modifier.width(6.dp))
-            if (generating) {
-                IconButton(onClick = onStop) {
-                    Icon(Icons.Default.Stop, contentDescription = stringResource(R.string.cd_stop_generation), tint = MaterialTheme.colorScheme.error)
-                }
-            } else {
-                IconButton(onClick = onSend) {
-                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = stringResource(R.string.cd_send_message), tint = MaterialTheme.colorScheme.primary)
-                }
+        } else {
+            IconButton(
+                onClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onSend()
+                },
+                enabled = canSend
+            ) {
+                Icon(
+                    Icons.AutoMirrored.Filled.Send,
+                    contentDescription = stringResource(R.string.cd_send_message),
+                    tint = if (canSend) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                )
             }
         }
     }
@@ -320,9 +403,12 @@ private fun StreamingAssistantBubble(
                     Surface(
                         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.55f),
                         shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.fillMaxWidth().clickable { showThink = !showThink }
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 48.dp)
+                            .clickable { showThink = !showThink }
                     ) {
-                        Column(modifier = Modifier.padding(8.dp)) {
+                        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
                                     text = if (split.answer.isBlank()) "Thinking..." else "Thought process",
@@ -334,7 +420,7 @@ private fun StreamingAssistantBubble(
                                     modifier = Modifier.weight(1f)
                                 )
                                 Icon(
-                                    imageVector = if (showThink) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                    imageVector = if (showThink) KhanIcons.ExpandLess else KhanIcons.ExpandMore,
                                     contentDescription = if (showThink) "Collapse thought process" else "Expand thought process",
                                     modifier = Modifier.size(18.dp)
                                 )
@@ -371,7 +457,6 @@ private fun MessageBubble(
 ) {
     val isUser = msg.role == "user"
     var showThink by remember(msg.id) { mutableStateOf(false) }
-    val ctx = LocalContext.current
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -386,8 +471,10 @@ private fun MessageBubble(
                 if (msg.imagePaths.isNotEmpty()) {
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         items(msg.imagePaths, key = { it }) { path ->
-                            val exists = remember(path) { File(path).exists() }
-                            if (!exists) {
+                            val exists by produceState<Boolean?>(initialValue = null, path) {
+                                value = withContext(Dispatchers.IO) { File(path).exists() }
+                            }
+                            if (exists == false) {
                                 Surface(
                                     color = MaterialTheme.colorScheme.errorContainer,
                                     shape = RoundedCornerShape(10.dp),
@@ -400,7 +487,7 @@ private fun MessageBubble(
                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                                     )
                                 }
-                            } else {
+                            } else if (exists == true) {
                                 val bmp by produceState<Bitmap?>(initialValue = ThumbnailCache.get("$path#480"), path) {
                                     if (value == null) value = ThumbnailCache.load(path, 480)
                                 }
@@ -437,9 +524,12 @@ private fun MessageBubble(
                     Surface(
                         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.55f),
                         shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.fillMaxWidth().clickable { showThink = !showThink }
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 48.dp)
+                            .clickable { showThink = !showThink }
                     ) {
-                        Column(modifier = Modifier.padding(8.dp)) {
+                        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
                                     text = if (msg.content.isBlank()) "Thought process (max tokens reached)" else "Thought process",
@@ -451,7 +541,7 @@ private fun MessageBubble(
                                     modifier = Modifier.weight(1f)
                                 )
                                 Icon(
-                                    imageVector = if (showThink) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                    imageVector = if (showThink) KhanIcons.ExpandLess else KhanIcons.ExpandMore,
                                     contentDescription = if (showThink) "Collapse thought process" else "Expand thought process",
                                     modifier = Modifier.size(18.dp)
                                 )
@@ -474,7 +564,7 @@ private fun MessageBubble(
                     } else {
                         MarkdownMessageText(
                             text = msg.content,
-                            onCopyCode = { code -> copyToClipboard(ctx, code) }
+                            onCopyCode = onCopy
                         )
                     }
                 }
@@ -493,7 +583,7 @@ private fun MessageBubble(
         Row(horizontalArrangement = Arrangement.spacedBy(0.dp)) {
             val copyText = msg.content.ifBlank { msg.thinking }
             IconButton(onClick = { onCopy(copyText) }, modifier = Modifier.size(48.dp)) {
-                Icon(Icons.Default.ContentCopy, contentDescription = "Copy message", modifier = Modifier.size(18.dp))
+                Icon(KhanIcons.ContentCopy, contentDescription = "Copy message", modifier = Modifier.size(18.dp))
             }
             IconButton(onClick = { onShare(copyText) }, modifier = Modifier.size(48.dp)) {
                 Icon(Icons.Default.Share, contentDescription = "Share message", modifier = Modifier.size(18.dp))
@@ -578,16 +668,21 @@ private fun MarkdownMessageText(text: String, onCopyCode: (String) -> Unit) {
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.primary
                                 )
-                                Text(
-                                    text = "Copy",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    fontWeight = FontWeight.SemiBold,
+                                Box(
                                     modifier = Modifier
+                                        .defaultMinSize(minWidth = 48.dp, minHeight = 40.dp)
                                         .semantics { contentDescription = "Copy code block" }
                                         .clickable { onCopyCode(block.code) }
-                                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                                )
+                                        .padding(horizontal = 8.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "Copy",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
                             }
                             Spacer(Modifier.height(4.dp))
                             Text(

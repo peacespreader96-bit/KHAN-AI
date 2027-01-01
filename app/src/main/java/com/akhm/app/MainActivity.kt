@@ -14,11 +14,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -26,17 +26,11 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Description
-import androidx.compose.material.icons.filled.Image
-import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.Tune
-import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.Button
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.DropdownMenu
@@ -73,7 +67,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -92,9 +85,13 @@ import com.akhm.app.ui.hub.ModelHubDialog
 import com.akhm.app.ui.hub.SystemInstructionsDialog
 import com.akhm.app.ui.models.ModelsTab
 import com.akhm.app.ui.onboarding.WelcomeDialog
+import com.akhm.app.ui.theme.KhanColors
+import com.akhm.app.ui.theme.KhanIcons
 import com.akhm.app.ui.theme.KhanTheme
 import com.akhm.app.util.AkhmLogger
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     private lateinit var viewModel: KhanViewModel
@@ -135,15 +132,15 @@ private fun KhanApp(viewModel: KhanViewModel) {
     val state by viewModel.uiState.collectAsState()
 
     var tab by rememberSaveable { mutableIntStateOf(0) }
-    var showAttachSheet by remember { mutableStateOf(false) }
+    var showAttachSheet by rememberSaveable { mutableStateOf(false) }
     var showModelPicker by remember { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
-    var showSystemInstructions by remember { mutableStateOf(false) }
-    var showAbout by remember { mutableStateOf(false) }
-    var showModelHub by remember { mutableStateOf(false) }
+    var showSystemInstructions by rememberSaveable { mutableStateOf(false) }
+    var showAbout by rememberSaveable { mutableStateOf(false) }
+    var showModelHub by rememberSaveable { mutableStateOf(false) }
 
-    var pendingImportType by remember { mutableStateOf("GGUF") }
-    var pendingAttachKind by remember { mutableStateOf("TXT") }
+    var pendingImportType by rememberSaveable { mutableStateOf("GGUF") }
+    var pendingAttachKind by rememberSaveable { mutableStateOf("TXT") }
 
     LaunchedEffect(Unit) {
         viewModel.snackbarEvents.collect { msg ->
@@ -160,12 +157,6 @@ private fun KhanApp(viewModel: KhanViewModel) {
     val attachPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             viewModel.prepareAttachment(uri, pendingAttachKind)
-        }
-    }
-
-    val mmprojByModelId = remember(state.models) {
-        state.models.filter { it.type == "GGUF" }.associate { m ->
-            m.id to viewModel.core.resolveMmprojPath(m, state.models)
         }
     }
 
@@ -210,12 +201,13 @@ private fun KhanApp(viewModel: KhanViewModel) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .defaultMinSize(minHeight = 48.dp)
                                     .clip(RoundedCornerShape(10.dp))
                                     .clickable {
                                         viewModel.refreshDb(conv.id)
                                         scope.launch { drawerState.close() }
                                     }
-                                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
@@ -259,6 +251,7 @@ private fun KhanApp(viewModel: KhanViewModel) {
                                 Box(modifier = Modifier.weight(1f, fill = false)) {
                                     Row(
                                         modifier = Modifier
+                                            .defaultMinSize(minHeight = 40.dp)
                                             .clip(RoundedCornerShape(6.dp))
                                             .clickable { showModelPicker = true }
                                             .padding(vertical = 2.dp),
@@ -285,44 +278,44 @@ private fun KhanApp(viewModel: KhanViewModel) {
                                             modifier = Modifier.size(16.dp)
                                         )
                                     }
-                                DropdownMenu(
-                                    expanded = showModelPicker,
-                                    onDismissRequest = { showModelPicker = false }
-                                ) {
-                                    if (ggufModels.isEmpty()) {
-                                        DropdownMenuItem(
-                                            text = { Text("Import or download a model") },
-                                            onClick = {
-                                                showModelPicker = false
-                                                tab = 1
-                                            }
-                                        )
-                                    } else {
-                                        ggufModels.forEach { m ->
-                                            val paired = !mmprojByModelId[m.id].isNullOrBlank()
-                                            val prefix = if (m.id == state.activeLlm?.id) "✓ " else ""
-                                            val suffix = if (paired) " [VL]" else ""
+                                    DropdownMenu(
+                                        expanded = showModelPicker,
+                                        onDismissRequest = { showModelPicker = false }
+                                    ) {
+                                        if (ggufModels.isEmpty()) {
                                             DropdownMenuItem(
-                                                text = {
-                                                    Text(
-                                                        text = "$prefix${m.name}$suffix",
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis,
-                                                        fontWeight = if (m.id == state.activeLlm?.id) FontWeight.Bold else FontWeight.Normal
-                                                    )
-                                                },
+                                                text = { Text("Import or download a model") },
                                                 onClick = {
                                                     showModelPicker = false
-                                                    viewModel.loadLlmModel(m)
+                                                    tab = 1
                                                 }
                                             )
+                                        } else {
+                                            ggufModels.forEach { m ->
+                                                val paired = !state.mmprojByModelId[m.id].isNullOrBlank()
+                                                val prefix = if (m.id == state.activeLlm?.id) "✓ " else ""
+                                                val suffix = if (paired) " [VL]" else ""
+                                                DropdownMenuItem(
+                                                    text = {
+                                                        Text(
+                                                            text = "$prefix${m.name}$suffix",
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                            fontWeight = if (m.id == state.activeLlm?.id) FontWeight.Bold else FontWeight.Normal
+                                                        )
+                                                    },
+                                                    onClick = {
+                                                        showModelPicker = false
+                                                        viewModel.loadLlmModel(m)
+                                                    }
+                                                )
+                                            }
                                         }
                                     }
                                 }
-                                }
                                 if (state.hasVision) {
                                     Surface(
-                                        color = Color(0xFF15803D),
+                                        color = KhanColors.VisionBadgeBg,
                                         shape = RoundedCornerShape(6.dp)
                                     ) {
                                         Row(
@@ -330,16 +323,16 @@ private fun KhanApp(viewModel: KhanViewModel) {
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
                                             Icon(
-                                                Icons.Default.Visibility,
+                                                KhanIcons.Visibility,
                                                 contentDescription = "Vision ready",
-                                                tint = Color.White,
+                                                tint = KhanColors.VisionBadgeFg,
                                                 modifier = Modifier.size(11.dp)
                                             )
                                             Spacer(Modifier.width(3.dp))
                                             Text(
                                                 text = "VL",
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = Color.White,
+                                                color = KhanColors.VisionBadgeFg,
                                                 fontWeight = FontWeight.SemiBold,
                                                 maxLines = 1,
                                                 softWrap = false
@@ -430,17 +423,17 @@ private fun KhanApp(viewModel: KhanViewModel) {
                 )
             },
             bottomBar = {
-                NavigationBar(modifier = Modifier.navigationBarsPadding()) {
+                NavigationBar {
                     NavigationBarItem(
                         selected = tab == 0,
                         onClick = { tab = 0 },
-                        icon = { Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = null) },
+                        icon = { Icon(KhanIcons.Chat, contentDescription = null) },
                         label = { Text(stringResource(R.string.tab_chat)) }
                     )
                     NavigationBarItem(
                         selected = tab == 1,
                         onClick = { tab = 1 },
-                        icon = { Icon(Icons.Default.Tune, contentDescription = null) },
+                        icon = { Icon(KhanIcons.Tune, contentDescription = null) },
                         label = { Text(stringResource(R.string.tab_models)) }
                     )
                     NavigationBarItem(
@@ -449,7 +442,7 @@ private fun KhanApp(viewModel: KhanViewModel) {
                             tab = 2
                             viewModel.refreshTelemetry()
                         },
-                        icon = { Icon(Icons.Default.Memory, contentDescription = null) },
+                        icon = { Icon(KhanIcons.Memory, contentDescription = null) },
                         label = { Text(stringResource(R.string.tab_device)) }
                     )
                 }
@@ -461,27 +454,33 @@ private fun KhanApp(viewModel: KhanViewModel) {
                         messages = state.messages,
                         generating = state.generating,
                         llmLoading = state.llmLoading,
+                        hasActiveModel = state.activeLlm != null,
                         streamingFlow = viewModel.streamingFlow,
+                        inputTextFlow = viewModel.inputText,
                         expectOpenThink = (state.thinkingCapability == ThinkingCapability.ALWAYS_ON ||
                             (state.thinkingCapability == ThinkingCapability.TOGGLEABLE && state.settings.enableThinking)) &&
                             viewModel.core.lastTemplateOpenedThink,
                         thinkingActive = state.thinkingCapability == ThinkingCapability.ALWAYS_ON ||
                             (state.thinkingCapability == ThinkingCapability.TOGGLEABLE && state.settings.enableThinking),
-                        inputText = state.inputText,
                         onInputChange = { viewModel.updateInputText(it) },
                         attachments = state.pendingAttachments,
                         onRemoveAttachment = { viewModel.removeAttachment(it) },
                         onOpenAttach = { showAttachSheet = true },
+                        onOpenModels = { tab = 1 },
+                        onOpenModelHub = { showModelHub = true },
                         onSend = { viewModel.sendUserMessage() },
                         onStop = { viewModel.stopGeneration() },
-                        onCopy = { copyToClipboard(ctx, it) },
+                        onCopy = {
+                            copyToClipboard(ctx, it)
+                            scope.launch { snackbar.showSnackbar("Copied to clipboard.") }
+                        },
                         onShare = { shareText(ctx, it) },
                         onEdit = { viewModel.editMessage(it) },
                         onRegenerate = { viewModel.regenerateMessage(it) }
                     )
                     1 -> ModelsTab(
                         models = state.models,
-                        mmprojByModelId = mmprojByModelId,
+                        mmprojByModelId = state.mmprojByModelId,
                         activeLlm = state.activeLlm,
                         hasVision = state.hasVision,
                         thinkingCapability = state.thinkingCapability,
@@ -522,6 +521,7 @@ private fun KhanApp(viewModel: KhanViewModel) {
                                 "RAM: ${state.deviceHealth.availRamMb}/${state.deviceHealth.totalRamMb} MB (LMKD threshold: ${state.deviceHealth.lowMemThresholdMb} MB)\n" +
                                 "Thermal: ${state.deviceHealth.thermalLabel}\nThinking: ${state.thinkingCapability} (${state.thinkingStyle})$benchStr"
                             copyToClipboard(ctx, report)
+                            scope.launch { snackbar.showSnackbar("Diagnostics copied to clipboard.") }
                         },
                         onRunBenchmark = { viewModel.runInAppBenchmark(versionName, llamaCommit) },
                         onStopBenchmark = { viewModel.stopBenchmark() },
@@ -532,8 +532,11 @@ private fun KhanApp(viewModel: KhanViewModel) {
                             }
                         },
                         onCopyLogs = {
-                            val txt = AkhmLogger.readRecentLogs(32_000)
-                            copyToClipboard(ctx, txt)
+                            scope.launch {
+                                val txt = withContext(Dispatchers.IO) { AkhmLogger.readRecentLogs(32_000) }
+                                copyToClipboard(ctx, txt)
+                                snackbar.showSnackbar("Logs copied to clipboard.")
+                            }
                         },
                         onClearLogs = { viewModel.clearLogs() }
                     )
@@ -554,7 +557,7 @@ private fun KhanApp(viewModel: KhanViewModel) {
                             pendingAttachKind = "IMAGE"
                             attachPicker.launch(arrayOf("image/*"))
                         }
-                    ) { Icon(Icons.Default.Image, contentDescription = null); Spacer(Modifier.width(6.dp)); Text("Image") }
+                    ) { Icon(KhanIcons.Image, contentDescription = null); Spacer(Modifier.width(6.dp)); Text("Image") }
                     OutlinedButton(
                         modifier = Modifier.weight(1f),
                         onClick = {
@@ -562,7 +565,7 @@ private fun KhanApp(viewModel: KhanViewModel) {
                             pendingAttachKind = "PDF"
                             attachPicker.launch(arrayOf("application/pdf"))
                         }
-                    ) { Icon(Icons.Default.Description, contentDescription = null); Spacer(Modifier.width(6.dp)); Text("PDF") }
+                    ) { Icon(KhanIcons.Description, contentDescription = null); Spacer(Modifier.width(6.dp)); Text("PDF") }
                 }
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedButton(
@@ -572,7 +575,7 @@ private fun KhanApp(viewModel: KhanViewModel) {
                             pendingAttachKind = "DOCX"
                             attachPicker.launch(arrayOf("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "*/*"))
                         }
-                    ) { Icon(Icons.Default.Description, contentDescription = null); Spacer(Modifier.width(6.dp)); Text("DOCX") }
+                    ) { Icon(KhanIcons.Description, contentDescription = null); Spacer(Modifier.width(6.dp)); Text("DOCX") }
                     OutlinedButton(
                         modifier = Modifier.weight(1f),
                         onClick = {
@@ -580,7 +583,7 @@ private fun KhanApp(viewModel: KhanViewModel) {
                             pendingAttachKind = "TXT"
                             attachPicker.launch(arrayOf("text/*", "*/*"))
                         }
-                    ) { Icon(Icons.Default.Description, contentDescription = null); Spacer(Modifier.width(6.dp)); Text("TXT / Code") }
+                    ) { Icon(KhanIcons.Description, contentDescription = null); Spacer(Modifier.width(6.dp)); Text("TXT / Code") }
                 }
                 Spacer(Modifier.height(12.dp))
             }

@@ -3,6 +3,7 @@ package com.akhm.app
 import com.akhm.app.data.models.RamFitLabel
 import com.akhm.app.util.AkhmLogger
 import com.akhm.app.util.AkhmValidators
+import com.akhm.app.util.IncrementalUtf8Decoder
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -79,6 +80,64 @@ class AkhmCoreTest {
     }
 
     @Test
+    fun thinkingBlockParser_handlesMultipleSequentialBlocksAndPreservesProse() {
+        val multi = AkhmValidators.splitThinkingBlocks(
+            "<think>First check</think>Part 1.\n<think>Second check</think>Part 2."
+        )
+        assertTrue(multi.thinking.contains("First check"))
+        assertTrue(multi.thinking.contains("Second check"))
+        assertTrue(multi.answer.contains("Part 1."))
+        assertTrue(multi.answer.contains("Part 2."))
+        assertFalse(multi.answer.contains("<think>"))
+        assertFalse(multi.answer.contains("</think>"))
+
+        val plain = AkhmValidators.stripStrayThinkTags("I think this works cleanly.")
+        assertEquals("I think this works cleanly.", plain)
+    }
+
+    @Test
+    fun incrementalUtf8Decoder_decodesSplitMultiByteSequencesByteByByte() {
+        val samples = listOf(
+            "Hello 🚀🔥🎉 world! 👨‍👩‍👧‍👦",
+            "ನಮಸ್ಕಾರ ಬೆಂಗಳೂರು",
+            "नमस्ते भारत",
+            "こんにちは世界 你好世界 안녕하세요"
+        )
+        for (sample in samples) {
+            val bytes = sample.toByteArray(StandardCharsets.UTF_8)
+            val decoder = IncrementalUtf8Decoder()
+            for (b in bytes) {
+                decoder.append(byteArrayOf(b))
+            }
+            val result = decoder.finish()
+            assertEquals(sample, result)
+            assertFalse(result.contains('\uFFFD'))
+        }
+    }
+
+    @Test
+    fun incrementalUtf8Decoder_handlesEmptyAndMultiChunkInputs() {
+        val decoder = IncrementalUtf8Decoder()
+        decoder.append(ByteArray(0))
+        assertEquals("", decoder.currentText())
+        val emojiBytes = "🚀".toByteArray(StandardCharsets.UTF_8) // 4 bytes
+        decoder.append(emojiBytes.copyOfRange(0, 2))
+        assertEquals("", decoder.currentText())
+        decoder.append(emojiBytes.copyOfRange(2, 4))
+        assertEquals("🚀", decoder.finish())
+    }
+
+    @Test
+    fun sanitizeModelFileName_stripsTraversalAndUnsafeCharacters() {
+        assertEquals("Qwen3-4B-Q4_K_M.gguf", AkhmValidators.sanitizeModelFileName("Qwen3-4B-Q4_K_M.gguf"))
+        assertEquals("evil.gguf", AkhmValidators.sanitizeModelFileName("../../etc/evil.gguf"))
+        assertEquals("model.gguf", AkhmValidators.sanitizeModelFileName("sub/dir/model.gguf"))
+        assertEquals("model.gguf", AkhmValidators.sanitizeModelFileName("C:\\Windows\\model.gguf"))
+        assertFalse(AkhmValidators.sanitizeModelFileName("..").contains(".."))
+        assertTrue(AkhmValidators.sanitizeModelFileName("   ").isNotBlank())
+    }
+
+    @Test
     fun imageSubsampling_preventsOomOnLargePhotos() {
         assertEquals(1, AkhmValidators.computeInSampleSize(512, 512, 512))
         assertEquals(2, AkhmValidators.computeInSampleSize(1024, 1024, 512))
@@ -106,7 +165,6 @@ class AkhmCoreTest {
 
     @Test
     fun adaptiveBudget_scalesThreadsByThermalHeadroomAndKvByRam() {
-        // Cool phone with plenty of RAM at 4K ctx -> full big cores, F16 KV, empty notice
         val cool = AkhmValidators.computeAdaptiveBudget(
             bigCores = 2,
             totalCores = 8,
@@ -123,7 +181,6 @@ class AkhmCoreTest {
         assertFalse(cool.useKvQ8)
         assertEquals("", cool.notice)
 
-        // OEM reports thermalStatus=0 (silent NONE bug) but headroom=0.96 -> elevated to moderate throttling
         val headroomWarm = AkhmValidators.computeAdaptiveBudget(
             bigCores = 2,
             totalCores = 8,
@@ -136,10 +193,9 @@ class AkhmCoreTest {
         )
         assertEquals(2, headroomWarm.genThreads)
         assertEquals(4, headroomWarm.batchThreads)
-        assertTrue(headroomWarm.useKvQ8) // >4K ctx auto-enables Q8_0 KV
+        assertTrue(headroomWarm.useKvQ8)
         assertTrue(headroomWarm.notice.isNotBlank())
 
-        // Moderate thermal + tight RAM headroom (500 MB above threshold) -> stepped threads + 2048 ctx cap + Q8_0 KV
         val warm = AkhmValidators.computeAdaptiveBudget(
             bigCores = 2,
             totalCores = 8,
@@ -155,7 +211,6 @@ class AkhmCoreTest {
         assertTrue(warm.useKvQ8)
         assertTrue(warm.notice.contains("Context", ignoreCase = true) || warm.notice.contains("Thermal", ignoreCase = true))
 
-        // Critical thermal + critically low RAM headroom -> 1 gen thread + 1024 ctx cap + Q8_0 KV
         val critical = AkhmValidators.computeAdaptiveBudget(
             bigCores = 2,
             totalCores = 8,
@@ -208,6 +263,24 @@ class AkhmCoreTest {
     }
 
     @Test
+    fun docxXmlExtractor_blocksXxeDoctypeAndEntityDeclarations() {
+        val xxeXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!DOCTYPE foo [ <!ENTITY xxe SYSTEM "file:///etc/passwd"> ]>
+            <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:body><w:p><w:r><w:t>&xxe;</w:t></w:r></w:p></w:body>
+            </w:document>
+        """.trimIndent()
+        var blocked = false
+        try {
+            AkhmValidators.extractDocxXmlText(xxeXml)
+        } catch (_: SecurityException) {
+            blocked = true
+        }
+        assertTrue("Expected SecurityException for XXE DOCTYPE/ENTITY", blocked)
+    }
+
+    @Test
     fun ringBufferLogs_capsSizeAndClearsCleanly() {
         val ring = ArrayDeque<String>()
         for (i in 1..300) {
@@ -240,7 +313,6 @@ class AkhmCoreTest {
     @Test
     fun d6_budgetTurnsToTokenLimit_dropsOldestWholePairsAndPreservesNewestTurn() {
         val turns = listOf("u1", "a1", "u2", "a2", "u3", "a3", "u4")
-        // Each turn costs 100 tokens -> 700 total; maxPromptTokens = 350 -> keep last 3 turns (u3, a3, u4)
         val budgeted = AkhmValidators.budgetTurnsToTokenLimit(
             turns = turns,
             maxPromptTokens = 350,
@@ -248,7 +320,6 @@ class AkhmCoreTest {
         )
         assertEquals(listOf("u3", "a3", "u4"), budgeted)
 
-        // Even if newest turn alone exceeds budget, it is never dropped
         val tinyBudget = AkhmValidators.budgetTurnsToTokenLimit(
             turns = turns,
             maxPromptTokens = 50,
@@ -282,10 +353,14 @@ class AkhmCoreTest {
     }
 
     @Test
-    fun loggerRedaction_stripsBearerAndHuggingFaceTokens() {
-        val raw = "HTTP 401 Authorization: Bearer hf_AbCdEfGhIjKlMnOpQrStUvWxYz123456 failed"
+    fun loggerRedaction_stripsBearerBasicTokenHfAndCrlf() {
+        val raw = "HTTP 401 Authorization: Bearer hf_AbCdEfGhIjKlMnOpQrStUvWxYz123456\r\nNextLine Basic dXNlcjpwYXNz Token secret123456"
         val sanitized = AkhmLogger.sanitizeLogMessage(raw)
         assertFalse(sanitized.contains("hf_AbCdEf"))
+        assertFalse(sanitized.contains("dXNlcjpwYXNz"))
+        assertFalse(sanitized.contains("secret123456"))
+        assertFalse(sanitized.contains("\r"))
+        assertFalse(sanitized.contains("\n"))
         assertTrue(sanitized.contains("[REDACTED]"))
     }
 }

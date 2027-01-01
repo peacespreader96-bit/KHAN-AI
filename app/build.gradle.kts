@@ -24,31 +24,19 @@ android {
 
         externalNativeBuild {
             cmake {
-                // GGML/LLAMA/MTMD flags are centrally managed in app/src/main/cpp/CMakeLists.txt
+                // Optimization, hardening, and GGML/LLAMA/MTMD flags are managed in app/src/main/cpp/CMakeLists.txt
                 arguments += listOf(
                     "-DANDROID_ABI=arm64-v8a",
                     "-DANDROID_PLATFORM=android-28",
-                    "-DANDROID_STL=c++_shared",
+                    "-DANDROID_STL=c++_static",
                     "-DCMAKE_BUILD_TYPE=Release"
-                )
-                cFlags += listOf(
-                    "-O3",
-                    "-ffunction-sections",
-                    "-fdata-sections",
-                    "-fvisibility=hidden",
-                    "-DNDEBUG"
-                )
-                cppFlags += listOf(
-                    "-std=c++20",
-                    "-O3",
-                    "-ffunction-sections",
-                    "-fdata-sections",
-                    "-fvisibility=hidden",
-                    "-fvisibility-inlines-hidden",
-                    "-DNDEBUG"
                 )
             }
         }
+    }
+
+    androidResources {
+        localeFilters += listOf("en")
     }
 
     signingConfigs {
@@ -100,6 +88,11 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    lint {
+        abortOnError = true
+        checkReleaseBuilds = false
+    }
+
     packaging {
         jniLibs {
             useLegacyPackaging = false
@@ -109,7 +102,12 @@ android {
                 "META-INF/DEPENDENCIES",
                 "META-INF/LICENSE*",
                 "META-INF/NOTICE*",
-                "META-INF/*.kotlin_module"
+                "META-INF/*.kotlin_module",
+                "META-INF/INDEX.LIST",
+                "DebugProbesKt.bin",
+                "kotlin-tooling-metadata.json",
+                "org/bouncycastle/pqc/**",
+                "org/bouncycastle/x509/**"
             )
         }
     }
@@ -129,7 +127,7 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.material3:material3")
-    implementation("androidx.compose.material:material-icons-extended:1.7.8")
+    implementation("androidx.compose.material:material-icons-core")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.tom-roush:pdfbox-android:2.0.27.0")
 

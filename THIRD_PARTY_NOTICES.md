@@ -19,12 +19,12 @@ KHAN-AI incorporates the following open-source software components:
 - **Usage**: Offline text extraction for attached PDF documents.
 
 ## 4. AndroidX, Jetpack Compose & Material 3
-- **Artifacts**: `androidx.compose:compose-bom:2026.02.00`, `androidx.core:core-ktx:1.15.0`, `androidx.activity:activity-compose:1.12.4`, `androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.7`, `androidx.compose.material:material-icons-extended:1.7.8`
+- **Artifacts**: `androidx.compose:compose-bom:2026.02.00`, `androidx.core:core-ktx:1.15.0`, `androidx.activity:activity-compose:1.12.4`, `androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.7`, `androidx.compose.material:material-icons-core`
 - **License**: Apache License 2.0
 - **Usage**: UI framework, lifecycle/ViewModel state management, and Material 3 components.
 
 ## 5. Kotlin Standard Library & Coroutines
-- **Artifacts**: Kotlin 2.3.10, `org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0`
+- **Artifacts**: Kotlin 2.3.21, `org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0`
 - **License**: Apache License 2.0
 
 ## 6. Test Dependencies (Not Shipped in Release APK)

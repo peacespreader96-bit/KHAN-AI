@@ -15,7 +15,6 @@ import android.provider.OpenableColumns
 import com.akhm.app.AkhmNative
 import com.akhm.app.TokenCallback
 import com.akhm.app.data.db.AkhmDb
-import com.akhm.app.data.models.AdaptiveBudget
 import com.akhm.app.data.models.ChatAttachment
 import com.akhm.app.data.models.ChatMessage
 import com.akhm.app.data.models.DeviceHealth
@@ -26,6 +25,7 @@ import com.akhm.app.data.models.ThinkingCapability
 import com.akhm.app.util.AkhmLogger
 import com.akhm.app.util.AkhmValidators
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import kotlinx.coroutines.CancellationException
@@ -40,6 +40,7 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.nio.ByteBuffer
+import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.ZipInputStream
@@ -48,7 +49,8 @@ import kotlin.coroutines.coroutineContext
 private data class CachedRgbImage(
     val buffer: ByteBuffer,
     val width: Int,
-    val height: Int
+    val height: Int,
+    val byteSize: Int = width * height * 3
 )
 
 data class LoadedModelConfig(
@@ -65,14 +67,15 @@ data class LoadedModelConfig(
 )
 
 class AkhmCore(private val context: Context) {
-    val db = AkhmDb(context)
+    val db: AkhmDb = AkhmDb.getInstance(context)
     private val prefs = context.getSharedPreferences("akhm_prefs_v2", Context.MODE_PRIVATE)
-    private val nativeDispatcher = Executors.newSingleThreadExecutor { r ->
+    private val nativeExecutor = Executors.newSingleThreadExecutor { r ->
         Thread({
             runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
             r.run()
         }, "akhm-native")
-    }.asCoroutineDispatcher()
+    }
+    private val nativeDispatcher = nativeExecutor.asCoroutineDispatcher()
 
     private val genCounter = AtomicLong(0L)
     @Volatile var activeLlmPath: String? = null
@@ -101,9 +104,8 @@ class AkhmCore(private val context: Context) {
     @Volatile private var cachedHeadroom: Float = Float.NaN
 
     private val rgbCacheLock = Any()
-    private val rgbCache = object : LinkedHashMap<String, CachedRgbImage>(6, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedRgbImage>?): Boolean = size > 4
-    }
+    private var rgbCacheBytes: Long = 0L
+    private val rgbCache = LinkedHashMap<String, CachedRgbImage>(6, 0.75f, true)
 
     private val cachedTotalCores: Int = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
     private val cachedBigCores: Int by lazy {
@@ -117,6 +119,27 @@ class AkhmCore(private val context: Context) {
 
     init {
         AkhmLogger.init(context)
+    }
+
+    private fun putRgbCache(path: String, img: CachedRgbImage) {
+        synchronized(rgbCacheLock) {
+            rgbCache.remove(path)?.let { rgbCacheBytes -= it.byteSize }
+            rgbCache[path] = img
+            rgbCacheBytes += img.byteSize
+            val iter = rgbCache.entries.iterator()
+            while (iter.hasNext() && (rgbCache.size > MAX_RGB_CACHE_ENTRIES || rgbCacheBytes > MAX_RGB_CACHE_BYTES)) {
+                val eldest = iter.next()
+                rgbCacheBytes -= eldest.value.byteSize
+                iter.remove()
+            }
+        }
+    }
+
+    private fun clearRgbCache() {
+        synchronized(rgbCacheLock) {
+            rgbCache.clear()
+            rgbCacheBytes = 0L
+        }
     }
 
     private fun ensurePdfBoxInit() {
@@ -236,7 +259,7 @@ class AkhmCore(private val context: Context) {
     }
 
     fun lastNativeError(): String {
-        return if (AkhmNative.llmAvailable) {
+        return if (AkhmNative.isLoaded) {
             runCatching { AkhmNative.nativeLlmLastErrorUtf8().toString(Charsets.UTF_8) }.getOrDefault("")
         } else ""
     }
@@ -246,7 +269,6 @@ class AkhmCore(private val context: Context) {
      * Only pairs when:
      * 1) Explicitly paired by the user (model.mmprojPath exists), OR
      * 2) Both GGUF and MMPROJ were downloaded from the exact same Hugging Face repository (non-blank repoId match).
-     * Never blindly picks "the first one" or pairs a single projector with unrelated models.
      */
     fun resolveMmprojPath(model: LocalModel, allModels: List<LocalModel>): String {
         if (model.mmprojPath == "NONE") return ""
@@ -311,7 +333,7 @@ class AkhmCore(private val context: Context) {
 
     /**
      * D4: Runs on Dispatchers.IO (never nativeDispatcher) with progress callback and cooperative cancellation.
-     * Prevents overwriting an actively loaded model file.
+     * Prevents overwriting an actively loaded model file and enforces canonical directory confinement.
      */
     suspend fun importModelAtomic(
         uri: Uri,
@@ -319,12 +341,16 @@ class AkhmCore(private val context: Context) {
         onProgress: (bytesCopied: Long, totalBytes: Long) -> Unit = { _, _ -> }
     ): Result<LocalModel> = withContext(Dispatchers.IO) {
         val rawName = queryDisplayName(uri)
-        val safeName = rawName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val safeName = AkhmValidators.sanitizeModelFileName(rawName)
         val modelsDir = File(context.filesDir, "models").apply { mkdirs() }
+        val modelsDirCanonical = modelsDir.canonicalPath
         val dest = File(modelsDir, safeName)
         val tmp = File(modelsDir, "$safeName.${System.currentTimeMillis()}.tmp")
 
         try {
+            if (!dest.canonicalPath.startsWith(modelsDirCanonical + File.separator)) {
+                error("Invalid destination model filename.")
+            }
             if (activeLlmPath != null && File(activeLlmPath!!).canonicalPath == dest.canonicalPath) {
                 error("Cannot overwrite the currently loaded model. Unload or switch models first.")
             }
@@ -361,8 +387,18 @@ class AkhmCore(private val context: Context) {
                 }
             } ?: error("Unable to open selected file stream.")
 
-            if (dest.exists()) dest.delete()
-            if (!tmp.renameTo(dest)) {
+            // Re-check active model right before atomic rename to eliminate TOCTOU window
+            if (activeLlmPath != null && File(activeLlmPath!!).canonicalPath == dest.canonicalPath) {
+                tmp.delete()
+                error("Cannot overwrite the currently loaded model. Unload or switch models first.")
+            }
+
+            var renamed = tmp.renameTo(dest)
+            if (!renamed) {
+                if (dest.exists()) dest.delete()
+                renamed = tmp.renameTo(dest)
+            }
+            if (!renamed) {
                 tmp.delete()
                 error("Atomic rename failed while saving $safeName.")
             }
@@ -382,19 +418,25 @@ class AkhmCore(private val context: Context) {
         }
     }
 
+    /** Packs ARGB pixels into a flat ByteArray first, then performs a single bulk ByteBuffer.put. */
     private fun packBitmapToDirectRgb(bmp: Bitmap): CachedRgbImage {
         val w = bmp.width
         val h = bmp.height
-        val pixels = IntArray(w * h)
+        val count = w * h
+        val pixels = IntArray(count)
         bmp.getPixels(pixels, 0, w, 0, 0, w, h)
-        val buf = ByteBuffer.allocateDirect(w * h * 3)
-        for (px in pixels) {
-            buf.put(((px shr 16) and 0xFF).toByte())
-            buf.put(((px shr 8) and 0xFF).toByte())
-            buf.put((px and 0xFF).toByte())
+        val rgb = ByteArray(count * 3)
+        var j = 0
+        for (i in 0 until count) {
+            val px = pixels[i]
+            rgb[j++] = ((px ushr 16) and 0xFF).toByte()
+            rgb[j++] = ((px ushr 8) and 0xFF).toByte()
+            rgb[j++] = (px and 0xFF).toByte()
         }
+        val buf = ByteBuffer.allocateDirect(rgb.size)
+        buf.put(rgb)
         buf.rewind()
-        return CachedRgbImage(buf, w, h)
+        return CachedRgbImage(buf, w, h, rgb.size)
     }
 
     private fun readExifRotationDegrees(uri: Uri): Int {
@@ -430,7 +472,7 @@ class AkhmCore(private val context: Context) {
             }) ?: return null
             try {
                 val packed = packBitmapToDirectRgb(bmp)
-                synchronized(rgbCacheLock) { rgbCache[path] = packed }
+                putRgbCache(path, packed)
                 packed
             } finally {
                 bmp.recycle()
@@ -444,7 +486,7 @@ class AkhmCore(private val context: Context) {
             when (kind) {
                 "IMAGE" -> {
                     val attDir = File(context.filesDir, "attachments").apply { mkdirs() }
-                    val outFile = File(attDir, "img_${System.currentTimeMillis()}.jpg")
+                    val outFile = File(attDir, "img_${UUID.randomUUID()}.jpg")
 
                     val rotationDeg = readExifRotationDegrees(uri)
                     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -488,14 +530,17 @@ class AkhmCore(private val context: Context) {
                     }
                     try {
                         val cachedRgb = packBitmapToDirectRgb(scaled)
-                        synchronized(rgbCacheLock) {
-                            rgbCache[outFile.absolutePath] = cachedRgb
-                        }
-                        FileOutputStream(outFile).use { out ->
-                            if (!scaled.compress(Bitmap.CompressFormat.JPEG, 88, out)) {
-                                error("Failed to encode normalized JPEG.")
+                        try {
+                            FileOutputStream(outFile).use { out ->
+                                if (!scaled.compress(Bitmap.CompressFormat.JPEG, 88, out)) {
+                                    error("Failed to encode normalized JPEG.")
+                                }
+                                out.flush()
                             }
-                            out.flush()
+                            putRgbCache(outFile.absolutePath, cachedRgb)
+                        } catch (t: Throwable) {
+                            runCatching { outFile.delete() }
+                            throw t
                         }
                     } finally {
                         scaled.recycle()
@@ -536,11 +581,15 @@ class AkhmCore(private val context: Context) {
                     }
                     val deadlineMs = System.currentTimeMillis() + MAX_PDF_PARSE_MS
                     val text = context.contentResolver.openInputStream(uri)?.use { inp ->
-                        PDDocument.load(inp).use { doc ->
+                        PDDocument.load(inp, MemoryUsageSetting.setupTempFileOnly()).use { doc ->
+                            if (doc.isEncrypted) {
+                                error("Encrypted PDFs are not supported.")
+                            }
                             val stripper = PDFTextStripper()
                             val sb = StringBuilder()
                             val pages = doc.numberOfPages.coerceAtMost(25)
                             for (p in 1..pages) {
+                                coroutineContext.ensureActive()
                                 if (System.currentTimeMillis() > deadlineMs) {
                                     sb.append("\n...[PDF parsing time limit reached]")
                                     break
@@ -563,12 +612,21 @@ class AkhmCore(private val context: Context) {
     }
 
     /**
-     * A1: Bounded DOCX XML reader (max 4 MB decompressed) to protect against zip bombs.
+     * A1: Bounded DOCX XML reader (max 4 MB decompressed, max 1,000 ZIP entries) to protect against zip bombs.
      */
-    internal fun readDocxDocumentXml(input: InputStream, maxBytes: Int = MAX_DOCX_XML_BYTES): String? {
+    internal fun readDocxDocumentXml(
+        input: InputStream,
+        maxBytes: Int = MAX_DOCX_XML_BYTES,
+        maxEntries: Int = MAX_DOCX_ENTRIES
+    ): String? {
         ZipInputStream(input).use { zis ->
+            var entryCount = 0
             var e = zis.nextEntry
             while (e != null) {
+                entryCount++
+                if (entryCount > maxEntries) {
+                    error("DOCX archive exceeds $maxEntries entry safety limit.")
+                }
                 if (AkhmValidators.isSafeZipPath(e.name) && e.name == "word/document.xml") {
                     val out = ByteArrayOutputStream()
                     val buf = ByteArray(8192)
@@ -595,7 +653,7 @@ class AkhmCore(private val context: Context) {
         settings: InferenceSettings,
         resolvedMmprojPath: String = model.mmprojPath
     ): Boolean = withContext(nativeDispatcher) {
-        if (!AkhmNative.llmAvailable) {
+        if (!AkhmNative.ensureLoaded()) {
             AkhmLogger.logError("LLM", "libakhm_llm.so unavailable")
             return@withContext false
         }
@@ -679,7 +737,7 @@ class AkhmCore(private val context: Context) {
     }
 
     suspend fun unloadLlmSync() = withContext(nativeDispatcher) {
-        if (AkhmNative.llmAvailable) {
+        if (AkhmNative.isLoaded) {
             AkhmNative.nativeLlmStop(0L)
             AkhmNative.nativeLlmUnload()
         }
@@ -748,7 +806,7 @@ class AkhmCore(private val context: Context) {
         @Suppress("UNUSED_PARAMETER") imagePaths: List<String> = emptyList(),
         onToken: (ByteArray) -> Unit
     ): Float = withContext(nativeDispatcher) {
-        if (!AkhmNative.llmAvailable || activeLlmPath == null) return@withContext -1f
+        if (!AkhmNative.isLoaded || activeLlmPath == null) return@withContext -1f
 
         // D5: Re-check thermals between generations and record any notice
         val health = inspectDeviceHealth()
@@ -762,31 +820,48 @@ class AkhmCore(private val context: Context) {
             ThinkingCapability.TOGGLEABLE -> settings.enableThinking
         }
 
-        // D6: Whole-turn context budgeting preserving system instructions and newest user turn
+        // D6 + A3-2: Whole-turn context budgeting with vision image token accounting and cached formatted prompt reuse
         val maxPromptTokens = (loadedConfig?.nCtx ?: settings.nCtx).coerceAtLeast(512) - 128
+        val perImageTokens = loadedConfig?.visionMaxTokens ?: settings.visionMaxTokens
+        var cachedPromptUtf8: ByteArray? = null
+        var cachedImages: List<String> = emptyList()
+        var cachedCandidateSize = -1
+
         val budgetedHistory = AkhmValidators.budgetTurnsToTokenLimit(history, maxPromptTokens) { candidate ->
-            val (r, c, _) = buildHistoryPayload(candidate, settings.systemPrompt, activeHasVision)
+            val (r, c, imgs) = buildHistoryPayload(candidate, settings.systemPrompt, activeHasVision)
             val rendered = AkhmNative.nativeLlmFormatChatUtf8(
                 roles = r.map { it.toByteArray(Charsets.UTF_8) }.toTypedArray(),
                 contents = c.map { it.toByteArray(Charsets.UTF_8) }.toTypedArray(),
                 addAssistant = true,
                 enableThinking = effectiveThink
             )
-            AkhmNative.nativeLlmCountTokensUtf8(rendered)
+            cachedPromptUtf8 = rendered
+            cachedImages = imgs
+            cachedCandidateSize = candidate.size
+            val textTokens = AkhmNative.nativeLlmCountTokensUtf8(rendered)
+            val imageTokens = if (activeHasVision) imgs.size * perImageTokens else 0
+            textTokens + imageTokens
         }
 
-        val (roles, contents, allValidImages) = buildHistoryPayload(
-            history = budgetedHistory,
-            systemPrompt = settings.systemPrompt,
-            visionEnabled = activeHasVision
-        )
-
-        val promptUtf8 = AkhmNative.nativeLlmFormatChatUtf8(
-            roles = roles.map { it.toByteArray(Charsets.UTF_8) }.toTypedArray(),
-            contents = contents.map { it.toByteArray(Charsets.UTF_8) }.toTypedArray(),
-            addAssistant = true,
-            enableThinking = effectiveThink
-        )
+        val promptUtf8: ByteArray
+        val allValidImages: List<String>
+        if (cachedPromptUtf8 != null && cachedCandidateSize == budgetedHistory.size) {
+            promptUtf8 = cachedPromptUtf8
+            allValidImages = cachedImages
+        } else {
+            val (roles, contents, imgs) = buildHistoryPayload(
+                history = budgetedHistory,
+                systemPrompt = settings.systemPrompt,
+                visionEnabled = activeHasVision
+            )
+            promptUtf8 = AkhmNative.nativeLlmFormatChatUtf8(
+                roles = roles.map { it.toByteArray(Charsets.UTF_8) }.toTypedArray(),
+                contents = contents.map { it.toByteArray(Charsets.UTF_8) }.toTypedArray(),
+                addAssistant = true,
+                enableThinking = effectiveThink
+            )
+            allValidImages = imgs
+        }
         lastTemplateOpenedThink = effectiveThink && AkhmNative.nativeLlmLastPromptOpenedThink()
 
         val activeImgPaths = if (activeHasVision) allValidImages else emptyList()
@@ -839,28 +914,29 @@ class AkhmCore(private val context: Context) {
     }
 
     fun stopLlm(genId: Long) {
-        if (AkhmNative.llmAvailable) AkhmNative.nativeLlmStop(genId)
+        if (AkhmNative.isLoaded) AkhmNative.nativeLlmStop(genId)
     }
 
     @Suppress("DEPRECATION")
     fun trimMemory(level: Int) {
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE) {
-            synchronized(rgbCacheLock) { rgbCache.clear() }
+            clearRgbCache()
         }
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
-            if (AkhmNative.llmAvailable && activeLlmPath != null) {
-                AkhmLogger.logInfo("MEM", "Trimming native KV cache (level=$level)")
-                AkhmNative.nativeLlmTrimCache()
-            }
+        // Preserve KV & Vision cache on TRIM_MEMORY_UI_HIDDEN (20) so screen-off / quick app switches stay instant
+        val shouldTrimKv = level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+            level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE
+        if (shouldTrimKv && AkhmNative.isLoaded && activeLlmPath != null) {
+            AkhmLogger.logInfo("MEM", "Trimming native KV cache (level=$level)")
+            AkhmNative.nativeLlmTrimCache()
         }
         if (level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE && activeLlmPath != null) {
             AkhmLogger.logInfo("MEM", "Critical background memory trim (level=$level); unloading model to avoid LMKD kill")
-            shutdownAsync()
+            shutdownAsync(releaseExecutor = false)
         }
     }
 
-    fun shutdownAsync() {
-        if (AkhmNative.llmAvailable) AkhmNative.nativeLlmStop(0L)
+    fun shutdownAsync(releaseExecutor: Boolean = false) {
+        if (AkhmNative.isLoaded) AkhmNative.nativeLlmStop(0L)
         activeLlmPath = null
         activeHasVision = false
         activeSupportsThinking = false
@@ -868,15 +944,23 @@ class AkhmCore(private val context: Context) {
         activeThinkingStyle = "NONE"
         lastTemplateOpenedThink = false
         loadedConfig = null
-        synchronized(rgbCacheLock) { rgbCache.clear() }
-        nativeDispatcher.executor.execute {
-            if (AkhmNative.llmAvailable) AkhmNative.nativeLlmUnload()
+        clearRgbCache()
+        runCatching {
+            nativeExecutor.execute {
+                if (AkhmNative.isLoaded) AkhmNative.nativeLlmUnload()
+            }
+            if (releaseExecutor) {
+                nativeExecutor.shutdown()
+            }
         }
     }
 
     companion object {
         const val MAX_DOCX_XML_BYTES = 4 * 1024 * 1024 // 4 MB zip-bomb cap
-        const val MAX_PDF_BYTES = 25L * 1024 * 1024 // 25 MB PDF size cap
-        const val MAX_PDF_PARSE_MS = 10_000L // 10 s PDF parse time cap
+        const val MAX_DOCX_ENTRIES = 1_000             // 1,000 ZIP entry cap
+        const val MAX_PDF_BYTES = 25L * 1024 * 1024    // 25 MB PDF size cap
+        const val MAX_PDF_PARSE_MS = 10_000L           // 10 s PDF parse time cap
+        private const val MAX_RGB_CACHE_ENTRIES = 4
+        private const val MAX_RGB_CACHE_BYTES = 8L * 1024 * 1024 // 8 MB RGB cache budget
     }
 }

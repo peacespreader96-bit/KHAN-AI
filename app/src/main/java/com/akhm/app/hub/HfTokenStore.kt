@@ -14,7 +14,7 @@ import javax.crypto.spec.GCMParameterSpec
 
 /**
  * Stores the optional Hugging Face read token encrypted with an Android Keystore AES-256-GCM key.
- * The token is never logged, never backed up (allowBackup=false), and can be cleared anytime.
+ * The token is never logged, never backed up (allowBackup=false + dataExtractionRules), and can be cleared anytime.
  */
 object HfTokenStore {
     private const val PREFS_NAME = "khan_hf_secure_prefs"
@@ -77,18 +77,27 @@ object HfTokenStore {
         val key = getOrCreateKey() ?: return ""
         return runCatching {
             val combined = Base64.decode(encoded, Base64.NO_WRAP)
-            if (combined.size <= GCM_IV_LEN) return ""
+            if (combined.size <= GCM_IV_LEN) {
+                prefs.edit().remove(KEY_TOKEN_ENC).apply()
+                return ""
+            }
             val iv = combined.copyOfRange(0, GCM_IV_LEN)
             val ciphertext = combined.copyOfRange(GCM_IV_LEN, combined.size)
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
             String(cipher.doFinal(ciphertext), StandardCharsets.UTF_8)
         }.onFailure {
-            AkhmLogger.logError("HfTokenStore", "Failed to decrypt HF token", it)
+            // Clear invalidated or corrupted ciphertext so subsequent reads don't repeatedly fail
+            prefs.edit().remove(KEY_TOKEN_ENC).apply()
+            AkhmLogger.logError("HfTokenStore", "Failed to decrypt HF token; cleared invalid entry", it)
         }.getOrDefault("")
     }
 
-    fun hasToken(context: Context): Boolean = loadToken(context).isNotBlank()
+    /** Fast non-decrypting presence check (avoids pulling plaintext secret onto heap or blocking on Keystore). */
+    fun hasToken(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return !prefs.getString(KEY_TOKEN_ENC, null).isNullOrBlank()
+    }
 
     fun clearToken(context: Context) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

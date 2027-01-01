@@ -41,7 +41,7 @@ class ModelDownloadJobService : JobService() {
         }
 
         monitorJob = serviceScope.launch {
-            val db = AkhmDb(applicationContext)
+            val db = AkhmDb.getInstance(applicationContext)
             // Resume any queued jobs
             db.listDownloadJobs()
                 .filter { it.status == "QUEUED" }
@@ -50,8 +50,7 @@ class ModelDownloadJobService : JobService() {
             // Keep UIDT job alive while downloads are actively running
             while (true) {
                 delay(1500L)
-                val active = db.listDownloadJobs().any { it.status == "RUNNING" || it.status == "QUEUED" }
-                if (!active) break
+                if (!ModelDownloadManager.hasActiveJobs()) break
             }
             jobFinished(params, false)
         }
@@ -60,9 +59,8 @@ class ModelDownloadJobService : JobService() {
 
     override fun onStopJob(params: JobParameters): Boolean {
         monitorJob?.cancel()
-        // Return true so system reschedules if downloads were still running
-        val active = AkhmDb(applicationContext).listDownloadJobs().any { it.status == "RUNNING" || it.status == "QUEUED" }
-        return active
+        // Lock-free in-memory check (never touches SQLite on Main thread)
+        return ModelDownloadManager.hasActiveJobs()
     }
 
     private fun ensureNotificationChannel() {

@@ -8,8 +8,8 @@ set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 
 # Propagate release optimization & section-GC flags to llama.cpp/ggml/mtmd/common
-set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -O3 -ffunction-sections -fdata-sections -DNDEBUG")
-set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -ffunction-sections -fdata-sections -fvisibility-inlines-hidden -DNDEBUG")
+set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -O3 -fomit-frame-pointer -ffunction-sections -fdata-sections -DNDEBUG")
+set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -fomit-frame-pointer -ffunction-sections -fdata-sections -fvisibility-inlines-hidden -DNDEBUG")
 
 # --- Maximum-speed ARMv8.2-A (Cortex-A76/A78: dotprod+fp16, no i8mm SIGILL) ---
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
@@ -66,11 +66,15 @@ target_compile_options(akhm_llm PRIVATE
     -fdata-sections
     -fvisibility=hidden
     -fvisibility-inlines-hidden
+    -Werror=format-security
 )
 target_link_options(akhm_llm PRIVATE
     -Wl,--exclude-libs,ALL
     -Wl,--gc-sections
     -Wl,--icf=safe
+    -Wl,-z,relro
+    -Wl,-z,now
+    -Wl,-z,noexecstack
     -Wl,-z,max-page-size=16384
     -Wl,-z,common-page-size=16384
 )

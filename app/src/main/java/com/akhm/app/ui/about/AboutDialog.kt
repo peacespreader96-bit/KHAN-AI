@@ -2,8 +2,9 @@ package com.akhm.app.ui.about
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -12,9 +13,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
@@ -42,15 +45,21 @@ fun AboutDialog(
             ) {
                 Text("Version $versionName (build $versionCode)", style = MaterialTheme.typography.bodyMedium)
                 Text(stringResource(R.string.about_developer), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
-                Text(
-                    text = stringResource(R.string.welcome_instagram_label),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.primary,
-                    textDecoration = TextDecoration.Underline,
+                Box(
                     modifier = Modifier
-                        .clickable { openExternalUrl(ctx, instagramUrl, onOpenUrlError) }
-                        .padding(vertical = 4.dp)
-                )
+                        .defaultMinSize(minHeight = 48.dp)
+                        .clickable(role = Role.Button) {
+                            openExternalUrl(ctx, instagramUrl, onOpenUrlError)
+                        },
+                    contentAlignment = Alignment.CenterStart
+                ) {
+                    Text(
+                        text = stringResource(R.string.welcome_instagram_label),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        textDecoration = TextDecoration.Underline
+                    )
+                }
                 HorizontalDivider()
                 Text("llama.cpp commit: $llamaCommit", style = MaterialTheme.typography.bodySmall)
                 Text("Open-Source Licenses", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)

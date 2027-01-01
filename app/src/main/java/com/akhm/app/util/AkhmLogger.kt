@@ -14,6 +14,10 @@ object AkhmLogger {
     private const val LOG_FILE_NAME = "akhm_debug_log.txt"
     private const val MAX_RING_ENTRIES = 250
 
+    private val HF_TOKEN_REGEX = Regex("hf_[A-Za-z0-9_\\-]{8,}")
+    private val AUTH_HEADER_REGEX = Regex("(Bearer|Basic|Token)\\s+[A-Za-z0-9._\\-+/=]+", RegexOption.IGNORE_CASE)
+    private val CRLF_REGEX = Regex("[\\r\\n]+")
+
     @Volatile private var appContext: Context? = null
     private val lock = Any()
     private val ring = ArrayDeque<String>(MAX_RING_ENTRIES)
@@ -59,24 +63,31 @@ object AkhmLogger {
     }
 
     internal fun sanitizeLogMessage(message: String): String {
-        // Never allow Bearer tokens or hf_ secrets into logs
         return message
-            .replace(Regex("hf_[A-Za-z0-9]{10,}"), "hf_[REDACTED]")
-            .replace(Regex("Bearer\\s+[A-Za-z0-9._\\-]+", RegexOption.IGNORE_CASE), "Bearer [REDACTED]")
+            .replace(HF_TOKEN_REGEX, "hf_[REDACTED]")
+            .replace(AUTH_HEADER_REGEX) { "${it.groupValues[1]} [REDACTED]" }
+            .replace(CRLF_REGEX, " ")
+    }
+
+    private fun sanitizeStackTrace(trace: String): String {
+        return trace
+            .replace(HF_TOKEN_REGEX, "hf_[REDACTED]")
+            .replace(AUTH_HEADER_REGEX) { "${it.groupValues[1]} [REDACTED]" }
     }
 
     private fun writeLine(level: String, tag: String, message: String, throwable: Throwable?, syncDisk: Boolean) {
         val ctx = appContext ?: return
+        val cleanTag = tag.replace(CRLF_REGEX, "_")
         val ts: String
         val entry: String
         synchronized(lock) {
             ts = timeFmt.format(Date())
             entry = buildString {
-                append("[$ts] [$level] [$tag] $message\n")
+                append("[$ts] [$level] [$cleanTag] $message\n")
                 if (throwable != null) {
                     val sw = StringWriter()
                     throwable.printStackTrace(PrintWriter(sw))
-                    append(sanitizeLogMessage(sw.toString()))
+                    append(sanitizeStackTrace(sw.toString()))
                     if (!endsWith("\n")) append("\n")
                 }
             }

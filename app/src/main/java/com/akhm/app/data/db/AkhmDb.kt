@@ -19,7 +19,7 @@ data class DownloadJobRecord(
     val expectedSize: Long,
     val expectedSha256: String,
     val downloadedBytes: Long,
-    val status: String, // "QUEUED", "DOWNLOADING", "PAUSED", "VERIFYING", "COMPLETED", "FAILED", "CANCELLED"
+    val status: String, // "QUEUED", "RUNNING", "PAUSED", "VERIFYING", "COMPLETED", "FAILED", "CANCELLED"
     val errorMessage: String = "",
     val partPath: String,
     val destPath: String,
@@ -27,8 +27,18 @@ data class DownloadJobRecord(
     val updatedAt: Long = System.currentTimeMillis()
 )
 
-class AkhmDb(context: Context) : SQLiteOpenHelper(context, "akhm_v2.db", null, 4) {
+class AkhmDb(context: Context) : SQLiteOpenHelper(context.applicationContext, "akhm_v2.db", null, 4) {
     private val appFilesDir: File = context.applicationContext.filesDir
+
+    companion object {
+        @Volatile private var instance: AkhmDb? = null
+
+        fun getInstance(context: Context): AkhmDb {
+            return instance ?: synchronized(this) {
+                instance ?: AkhmDb(context.applicationContext).also { instance = it }
+            }
+        }
+    }
 
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
@@ -173,8 +183,15 @@ class AkhmDb(context: Context) : SQLiteOpenHelper(context, "akhm_v2.db", null, 4
             "SELECT image_paths FROM messages WHERE conversation_id = ? AND image_paths != ''",
             arrayOf(id.toString())
         )
-        writableDatabase.delete("messages", "conversation_id = ?", arrayOf(id.toString()))
-        writableDatabase.delete("conversations", "id = ?", arrayOf(id.toString()))
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("messages", "conversation_id = ?", arrayOf(id.toString()))
+            db.delete("conversations", "id = ?", arrayOf(id.toString()))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
         deleteUnreferencedAttachments(candidatePaths)
     }
 
@@ -190,10 +207,17 @@ class AkhmDb(context: Context) : SQLiteOpenHelper(context, "akhm_v2.db", null, 4
             put("image_paths", msg.imagePaths.joinToString("\n"))
             put("timestamp", msg.timestamp)
         }
-        val id = writableDatabase.insert("messages", null, cv)
-        val upd = ContentValues().apply { put("updated_at", System.currentTimeMillis()) }
-        writableDatabase.update("conversations", upd, "id = ?", arrayOf(msg.conversationId.toString()))
-        return id
+        val db = writableDatabase
+        db.beginTransaction()
+        return try {
+            val id = db.insert("messages", null, cv)
+            val upd = ContentValues().apply { put("updated_at", System.currentTimeMillis()) }
+            db.update("conversations", upd, "id = ?", arrayOf(msg.conversationId.toString()))
+            db.setTransactionSuccessful()
+            id
+        } finally {
+            db.endTransaction()
+        }
     }
 
     fun listMessages(conversationId: Long): List<ChatMessage> {
@@ -324,7 +348,14 @@ class AkhmDb(context: Context) : SQLiteOpenHelper(context, "akhm_v2.db", null, 4
     }
 
     fun deleteModel(model: LocalModel) {
-        runCatching { File(model.path).delete() }
+        val modelsDirCanonical = runCatching { File(appFilesDir, "models").canonicalPath }.getOrNull()
+        runCatching {
+            val f = File(model.path)
+            val canonical = f.canonicalPath
+            if (modelsDirCanonical != null && canonical.startsWith(modelsDirCanonical + File.separator) && f.exists()) {
+                f.delete()
+            }
+        }
         // Clear any GGUF references to a deleted mmproj
         if (model.type == "MMPROJ") {
             val cv = ContentValues().apply { put("mmproj_path", "") }

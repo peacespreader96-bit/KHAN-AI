@@ -27,13 +27,15 @@ sealed class DownloadResult {
  * Resumable, verified GGUF download engine.
  * - Uses `.part` temporary files and HTTP `Range: bytes=<n>-`.
  * - Appends ONLY on `206 Partial Content` with matching `Content-Range`; restarts on `200 OK`.
- * - Follows redirects manually and strips `Authorization` header on cross-host CDN redirects.
+ * - Follows redirects manually, strips `Authorization` on cross-origin (scheme/host/port) redirects,
+ *   and blocks HTTPS-to-HTTP downgrades.
  * - Verifies byte size, optional SHA-256, and GGUF magic header before atomic rename.
  */
 object DownloadEngine {
     const val MIN_FREE_BUFFER_BYTES = 256L * 1024L * 1024L
     private const val MAX_REDIRECTS = 6
     private const val IO_BUFFER_BYTES = 64 * 1024
+    private val CONTENT_RANGE_REGEX = Regex("^bytes\\s+(\\d+)-(\\d+)/(\\d+|\\*)$", RegexOption.IGNORE_CASE)
 
     fun hasSufficientStorage(targetDir: File, remainingBytes: Long): Boolean {
         val free = targetDir.usableSpace
@@ -45,8 +47,7 @@ object DownloadEngine {
      */
     fun parseContentRange(header: String?): Triple<Long, Long, Long>? {
         if (header.isNullOrBlank()) return null
-        val m = Regex("^bytes\\s+(\\d+)-(\\d+)/(\\d+|\\*)$", RegexOption.IGNORE_CASE).matchEntire(header.trim())
-            ?: return null
+        val m = CONTENT_RANGE_REGEX.matchEntire(header.trim()) ?: return null
         val start = m.groupValues[1].toLongOrNull() ?: return null
         val end = m.groupValues[2].toLongOrNull() ?: return null
         val total = if (m.groupValues[3] == "*") -1L else (m.groupValues[3].toLongOrNull() ?: return null)
@@ -68,7 +69,8 @@ object DownloadEngine {
 
     /**
      * Opens an HTTP connection following redirects manually.
-     * Strips `Authorization` header whenever the redirect destination host differs from the initial host.
+     * Strips `Authorization` header whenever the redirect destination differs in scheme, host, or port,
+     * and blocks HTTPS-to-HTTP protocol downgrades.
      */
     internal fun openWithSafeRedirects(
         initialUrl: String,
@@ -77,20 +79,19 @@ object DownloadEngine {
         connectTimeoutMs: Int = 15_000,
         readTimeoutMs: Int = 30_000
     ): HttpURLConnection {
-        val originHost = URL(initialUrl).host.lowercase()
-        var currentUrl = initialUrl
+        val originUrl = URL(initialUrl)
+        var currentUrl = originUrl
         for (hop in 0..MAX_REDIRECTS) {
-            val parsed = URL(currentUrl)
-            val conn = (parsed.openConnection() as HttpURLConnection).apply {
+            val conn = (currentUrl.openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 instanceFollowRedirects = false
                 connectTimeout = connectTimeoutMs
                 readTimeout = readTimeoutMs
-                setRequestProperty("User-Agent", "KHAN-AI/3.4 (Android)")
+                setRequestProperty("User-Agent", "KHAN-AI/3.5 (Android)")
                 if (rangeStart > 0L) {
                     setRequestProperty("Range", "bytes=$rangeStart-")
                 }
-                if (token.isNotBlank() && parsed.host.lowercase() == originHost) {
+                if (token.isNotBlank() && HfApiClient.isSameOrigin(originUrl, currentUrl)) {
                     setRequestProperty("Authorization", "Bearer ${token.trim()}")
                 }
             }
@@ -101,7 +102,13 @@ object DownloadEngine {
                 if (loc.isNullOrBlank()) {
                     throw IllegalStateException("Redirect (HTTP $code) missing Location header")
                 }
-                currentUrl = URL(parsed, loc).toString()
+                val nextUrl = URL(currentUrl, loc)
+                if (originUrl.protocol.equals("https", ignoreCase = true) &&
+                    !nextUrl.protocol.equals("https", ignoreCase = true)
+                ) {
+                    throw SecurityException("Blocked insecure HTTPS-to-${nextUrl.protocol.uppercase()} redirect")
+                }
+                currentUrl = nextUrl
                 continue
             }
             return conn
@@ -132,7 +139,6 @@ object DownloadEngine {
 
         var existingBytes = if (partFile.exists()) partFile.length() else 0L
         if (expectedSize > 0L && existingBytes > expectedSize) {
-            // Corrupt/oversized part file -> restart cleanly
             partFile.delete()
             existingBytes = 0L
         }
@@ -148,7 +154,6 @@ object DownloadEngine {
             }
         }
 
-        // If part file already matches expectedSize, skip network and run verification directly
         if (expectedSize > 0L && existingBytes == expectedSize) {
             return verifyAndCommit(partFile, destFile, expectedSize, expectedSha256, verifyGgufMagic)
         }
@@ -159,7 +164,6 @@ object DownloadEngine {
             val code = conn.responseCode
 
             if (code == 416) {
-                // Range not satisfiable -> restart from 0
                 conn.disconnect()
                 partFile.delete()
                 existingBytes = 0L
@@ -192,7 +196,6 @@ object DownloadEngine {
                             totalExpected = range.third
                         }
                     } else {
-                        // Server returned unexpected Content-Range -> restart safely from byte 0
                         conn.disconnect()
                         partFile.delete()
                         existingBytes = 0L
@@ -206,7 +209,6 @@ object DownloadEngine {
                     }
                 }
                 200 -> {
-                    // Server ignored Range and sent full body -> overwrite from byte 0!
                     appendMode = false
                     existingBytes = 0L
                     val cl = conn.contentLengthLong
@@ -318,8 +320,12 @@ object DownloadEngine {
             partFile.delete()
             return DownloadResult.Failed(-5, "SHA-256 verification failed. The corrupted file was discarded.")
         }
-        if (destFile.exists()) destFile.delete()
-        val renamed = partFile.renameTo(destFile)
+        // Atomic POSIX rename replaces destFile directly without pre-deleting it first.
+        var renamed = partFile.renameTo(destFile)
+        if (!renamed) {
+            if (destFile.exists()) destFile.delete()
+            renamed = partFile.renameTo(destFile)
+        }
         if (!renamed) {
             partFile.copyTo(destFile, overwrite = true)
             partFile.delete()

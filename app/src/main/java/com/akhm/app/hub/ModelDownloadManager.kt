@@ -12,12 +12,14 @@ import com.akhm.app.data.db.AkhmDb
 import com.akhm.app.data.db.DownloadJobRecord
 import com.akhm.app.data.models.LocalModel
 import com.akhm.app.util.AkhmLogger
+import com.akhm.app.util.AkhmValidators
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.UUID
@@ -30,10 +32,13 @@ import java.util.concurrent.atomic.AtomicBoolean
  * and Android 14+ User-Initiated Data Transfer (UIDT) JobService scheduling.
  */
 object ModelDownloadManager {
+    private const val DB_PROGRESS_FLUSH_INTERVAL_MS = 2_000L
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val pauseFlags = ConcurrentHashMap<String, AtomicBoolean>()
     private val cancelFlags = ConcurrentHashMap<String, AtomicBoolean>()
     private val runningJobs = ConcurrentHashMap<String, Boolean>()
+    private val groupRegistrationLock = Any()
 
     private val _jobs = MutableStateFlow<List<DownloadJobRecord>>(emptyList())
     val jobs: StateFlow<List<DownloadJobRecord>> = _jobs.asStateFlow()
@@ -41,10 +46,16 @@ object ModelDownloadManager {
     private val _speeds = MutableStateFlow<Map<String, Long>>(emptyMap())
     val speeds: StateFlow<Map<String, Long>> = _speeds.asStateFlow()
 
-    private var onModelRegisteredCallback: (() -> Unit)? = null
+    @Volatile private var onModelRegisteredCallback: (() -> Unit)? = null
 
-    fun setOnModelRegistered(callback: () -> Unit) {
+    fun setOnModelRegistered(callback: (() -> Unit)?) {
         onModelRegisteredCallback = callback
+    }
+
+    /** Lock-free in-memory check safe to call on Main (e.g. from JobService.onStopJob). */
+    fun hasActiveJobs(): Boolean {
+        if (runningJobs.isNotEmpty()) return true
+        return _jobs.value.any { it.status == "RUNNING" || it.status == "QUEUED" }
     }
 
     fun isMeteredNetwork(context: Context): Boolean {
@@ -53,7 +64,7 @@ object ModelDownloadManager {
     }
 
     fun refreshFromDb(context: Context) {
-        val db = AkhmDb(context.applicationContext)
+        val db = AkhmDb.getInstance(context.applicationContext)
         val loaded = db.listDownloadJobs().map { job ->
             // If the app was killed mid-download, mark previously RUNNING jobs as PAUSED so user can resume
             if (job.status == "RUNNING" && runningJobs[job.id] != true) {
@@ -81,8 +92,9 @@ object ModelDownloadManager {
         includeMmproj: Boolean = false
     ): List<DownloadJobRecord> {
         val appCtx = context.applicationContext
-        val db = AkhmDb(appCtx)
+        val db = AkhmDb.getInstance(appCtx)
         val modelsDir = File(appCtx.filesDir, "models").apply { mkdirs() }
+        val modelsDirCanonical = modelsDir.canonicalPath
         val groupId = UUID.randomUUID().toString()
         val created = mutableListOf<DownloadJobRecord>()
 
@@ -96,9 +108,12 @@ object ModelDownloadManager {
 
         val now = System.currentTimeMillis()
         for ((file, type) in filesToQueue) {
-            val safeName = file.fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            val safeName = AkhmValidators.sanitizeModelFileName(file.fileName)
             val destFile = File(modelsDir, safeName)
             val partFile = File(modelsDir, "$safeName.part")
+            require(destFile.canonicalPath.startsWith(modelsDirCanonical + File.separator)) {
+                "Invalid destination path for $safeName"
+            }
             val job = DownloadJobRecord(
                 id = UUID.randomUUID().toString(),
                 repoId = repoId,
@@ -136,7 +151,7 @@ object ModelDownloadManager {
         cancelFlags[jobId] = cancelFlag
 
         scope.launch {
-            val db = AkhmDb(appCtx)
+            val db = AkhmDb.getInstance(appCtx)
             try {
                 val job = db.listDownloadJobs().firstOrNull { it.id == jobId } ?: return@launch
                 if (job.status == "COMPLETED") return@launch
@@ -148,6 +163,7 @@ object ModelDownloadManager {
                 val api = HfApiClient()
                 val downloadUrl = api.buildDownloadUrl(job.repoId, job.revision, job.remotePath)
                 val token = HfTokenStore.loadToken(appCtx)
+                var lastDbFlushMs = System.currentTimeMillis()
 
                 val result = DownloadEngine.downloadFile(
                     url = downloadUrl,
@@ -161,18 +177,25 @@ object ModelDownloadManager {
                     pauseFlag = pauseFlag,
                     cancelFlag = cancelFlag,
                     onProgress = { progress ->
-                        _speeds.value = _speeds.value + (jobId to progress.speedBytesPerSec)
+                        _speeds.update { it + (jobId to progress.speedBytesPerSec) }
+                        val nowMs = System.currentTimeMillis()
                         val updated = running.copy(
                             downloadedBytes = progress.downloadedBytes,
                             expectedSize = if (progress.totalBytes > 0L) progress.totalBytes else running.expectedSize,
-                            updatedAt = System.currentTimeMillis()
+                            updatedAt = nowMs
                         )
-                        db.upsertDownloadJob(updated)
-                        _jobs.value = db.listDownloadJobs()
+                        // Fast in-memory UI update; flush to SQLite at a calm 2s cadence to avoid Flash I/O contention
+                        _jobs.update { current ->
+                            current.map { if (it.id == jobId) updated else it }
+                        }
+                        if (nowMs - lastDbFlushMs >= DB_PROGRESS_FLUSH_INTERVAL_MS) {
+                            lastDbFlushMs = nowMs
+                            db.upsertDownloadJob(updated)
+                        }
                     }
                 )
 
-                _speeds.value = _speeds.value - jobId
+                _speeds.update { it - jobId }
 
                 when (result) {
                     is DownloadResult.Success -> {
@@ -227,68 +250,77 @@ object ModelDownloadManager {
     fun cancelJob(context: Context, jobId: String) {
         cancelFlags[jobId]?.set(true)
         if (runningJobs[jobId] != true) {
-            val db = AkhmDb(context.applicationContext)
-            db.listDownloadJobs().firstOrNull { it.id == jobId }?.let { job ->
-                File(job.partPath).delete()
+            val appCtx = context.applicationContext
+            scope.launch {
+                val db = AkhmDb.getInstance(appCtx)
+                db.listDownloadJobs().firstOrNull { it.id == jobId }?.let { job ->
+                    runCatching { File(job.partPath).delete() }
+                }
+                db.deleteDownloadJob(jobId)
+                _jobs.value = db.listDownloadJobs()
             }
+        }
+    }
+
+    fun removeCompletedJob(context: Context, jobId: String) {
+        val appCtx = context.applicationContext
+        scope.launch {
+            val db = AkhmDb.getInstance(appCtx)
             db.deleteDownloadJob(jobId)
             _jobs.value = db.listDownloadJobs()
         }
     }
 
-    fun removeCompletedJob(context: Context, jobId: String) {
-        val db = AkhmDb(context.applicationContext)
-        db.deleteDownloadJob(jobId)
-        _jobs.value = db.listDownloadJobs()
-    }
-
     private fun registerCompletedGroupIfReady(db: AkhmDb, completedJob: DownloadJobRecord) {
-        val allJobs = db.listDownloadJobs()
-        val groupJobs = allJobs.filter { it.groupId == completedJob.groupId }
-        val ggufJobs = groupJobs.filter { it.modelType == "GGUF" }.sortedBy { it.fileName }
-        val mmprojJobs = groupJobs.filter { it.modelType == "MMPROJ" }
+        var registered = false
+        synchronized(groupRegistrationLock) {
+            val allJobs = db.listDownloadJobs()
+            val groupJobs = allJobs.filter { it.groupId == completedJob.groupId }
+            val ggufJobs = groupJobs.filter { it.modelType == "GGUF" }.sortedBy { it.fileName }
+            val mmprojJobs = groupJobs.filter { it.modelType == "MMPROJ" }
 
-        // Register completed mmproj immediately
-        if (completedJob.modelType == "MMPROJ") {
-            db.upsertModel(
-                LocalModel(
-                    name = completedJob.fileName.substringBeforeLast('.'),
-                    path = completedJob.destPath,
-                    sizeBytes = completedJob.expectedSize,
-                    type = "MMPROJ",
-                    repoId = completedJob.repoId,
-                    sha256 = completedJob.expectedSha256
+            // Register completed mmproj immediately
+            if (completedJob.modelType == "MMPROJ") {
+                db.upsertModel(
+                    LocalModel(
+                        name = completedJob.fileName.substringBeforeLast('.'),
+                        path = completedJob.destPath,
+                        sizeBytes = completedJob.expectedSize,
+                        type = "MMPROJ",
+                        repoId = completedJob.repoId,
+                        sha256 = completedJob.expectedSha256
+                    )
                 )
-            )
-            // If the paired GGUF in this group is already registered, auto-pair them
-            val primaryGguf = ggufJobs.firstOrNull { it.status == "COMPLETED" }
-            if (primaryGguf != null) {
-                db.listModels().firstOrNull { it.path == primaryGguf.destPath }?.let { model ->
-                    db.updateModelMmproj(model.id, completedJob.destPath)
+                // If the paired GGUF in this group is already registered, auto-pair them
+                val primaryGguf = ggufJobs.firstOrNull { it.status == "COMPLETED" }
+                if (primaryGguf != null) {
+                    db.listModels().firstOrNull { it.path == primaryGguf.destPath }?.let { model ->
+                        db.updateModelMmproj(model.id, completedJob.destPath)
+                    }
                 }
-            }
-            onModelRegisteredCallback?.invoke()
-            return
-        }
-
-        // For GGUF (single or multi-part shards), wait until all GGUF shards in the group are completed
-        if (ggufJobs.isNotEmpty() && ggufJobs.all { it.status == "COMPLETED" }) {
-            val primaryShard = ggufJobs.first()
-            val totalSize = ggufJobs.sumOf { it.expectedSize }
-            val modelId = db.upsertModel(
-                LocalModel(
-                    name = primaryShard.fileName.substringBeforeLast('.'),
-                    path = primaryShard.destPath,
-                    sizeBytes = totalSize,
-                    type = "GGUF",
-                    repoId = primaryShard.repoId,
-                    sha256 = primaryShard.expectedSha256
+                registered = true
+            } else if (ggufJobs.isNotEmpty() && ggufJobs.all { it.status == "COMPLETED" }) {
+                // For GGUF (single or multi-part shards), wait until all GGUF shards in the group are completed
+                val primaryShard = ggufJobs.first()
+                val totalSize = ggufJobs.sumOf { it.expectedSize }
+                val modelId = db.upsertModel(
+                    LocalModel(
+                        name = primaryShard.fileName.substringBeforeLast('.'),
+                        path = primaryShard.destPath,
+                        sizeBytes = totalSize,
+                        type = "GGUF",
+                        repoId = primaryShard.repoId,
+                        sha256 = primaryShard.expectedSha256
+                    )
                 )
-            )
-            val completedMmproj = mmprojJobs.firstOrNull { it.status == "COMPLETED" }
-            if (completedMmproj != null && modelId > 0L) {
-                db.updateModelMmproj(modelId, completedMmproj.destPath)
+                val completedMmproj = mmprojJobs.firstOrNull { it.status == "COMPLETED" }
+                if (completedMmproj != null && modelId > 0L) {
+                    db.updateModelMmproj(modelId, completedMmproj.destPath)
+                }
+                registered = true
             }
+        }
+        if (registered) {
             onModelRegisteredCallback?.invoke()
         }
     }

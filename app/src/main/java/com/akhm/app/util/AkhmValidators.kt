@@ -8,11 +8,82 @@ import org.xml.sax.Attributes
 import org.xml.sax.InputSource
 import org.xml.sax.helpers.DefaultHandler
 import java.io.StringReader
+import java.nio.ByteBuffer
+import java.nio.CharBuffer
+import java.nio.charset.CharsetDecoder
+import java.nio.charset.CodingErrorAction
+import java.nio.charset.StandardCharsets
+import javax.xml.XMLConstants
 import javax.xml.parsers.SAXParserFactory
+
+/**
+ * O(1)-amortized incremental UTF-8 stream decoder that cleanly handles multi-byte codepoints
+ * (emoji, Kannada, Hindi, CJK) split across arbitrary chunk boundaries without O(N^2) re-decoding.
+ */
+class IncrementalUtf8Decoder(initialCapacity: Int = 256) {
+    private val decoder: CharsetDecoder = StandardCharsets.UTF_8.newDecoder()
+        .onMalformedInput(CodingErrorAction.REPLACE)
+        .onUnmappableCharacter(CodingErrorAction.REPLACE)
+    private var pendingBytes = ByteArray(0)
+    private val out = StringBuilder(initialCapacity)
+    private var charBuf = CharBuffer.allocate(256)
+
+    fun append(chunk: ByteArray) {
+        if (chunk.isEmpty()) return
+        val combined = if (pendingBytes.isEmpty()) {
+            chunk
+        } else {
+            ByteArray(pendingBytes.size + chunk.size).also {
+                System.arraycopy(pendingBytes, 0, it, 0, pendingBytes.size)
+                System.arraycopy(chunk, 0, it, pendingBytes.size, chunk.size)
+            }
+        }
+        val inBuf = ByteBuffer.wrap(combined)
+        if (charBuf.capacity() < combined.size + 4) {
+            charBuf = CharBuffer.allocate((combined.size + 4).coerceAtLeast(256))
+        }
+        while (inBuf.hasRemaining()) {
+            charBuf.clear()
+            val res = decoder.decode(inBuf, charBuf, false)
+            charBuf.flip()
+            if (charBuf.hasRemaining()) {
+                out.append(charBuf)
+            }
+            if (res.isUnderflow) break
+        }
+        pendingBytes = if (inBuf.hasRemaining()) {
+            ByteArray(inBuf.remaining()).also { inBuf.get(it) }
+        } else {
+            ByteArray(0)
+        }
+    }
+
+    fun finish(): String {
+        val inBuf = ByteBuffer.wrap(pendingBytes)
+        charBuf.clear()
+        decoder.decode(inBuf, charBuf, true)
+        charBuf.flip()
+        if (charBuf.hasRemaining()) out.append(charBuf)
+        charBuf.clear()
+        decoder.flush(charBuf)
+        charBuf.flip()
+        if (charBuf.hasRemaining()) out.append(charBuf)
+        pendingBytes = ByteArray(0)
+        return out.toString()
+    }
+
+    fun currentText(): String = out.toString()
+
+    val charLength: Int get() = out.length
+}
 
 object AkhmValidators {
     private val GGUF_MAGIC = byteArrayOf('G'.code.toByte(), 'G'.code.toByte(), 'U'.code.toByte(), 'F'.code.toByte())
     const val MEDIA_MARKER = "<__media__>"
+
+    private val SAFE_FILENAME_CHARS = Regex("[^a-zA-Z0-9._-]")
+    private val STANDALONE_THINK_CMD = Regex("(?<=^|[\\s>])/(?:no_)?think(?=$|[\\s<.,!?:;])")
+    private val DOCTYPE_OR_ENTITY = Regex("<!\\s*(?:DOCTYPE|ENTITY)\\b", RegexOption.IGNORE_CASE)
 
     private val THINK_TAG_PAIRS = listOf(
         "<think>" to "</think>",
@@ -37,6 +108,22 @@ object AkhmValidators {
         return normalized.split('/').none { it == ".." }
     }
 
+    /**
+     * Sanitizes an untrusted model filename so it can never escape `filesDir/models` via `.` or `..`
+     * or empty/hidden names.
+     */
+    fun sanitizeModelFileName(rawName: String): String {
+        val base = rawName.substringAfterLast('/').substringAfterLast('\\').trim()
+        var safe = base.replace(SAFE_FILENAME_CHARS, "_").trimStart('.')
+        while (safe.contains("..")) {
+            safe = safe.replace("..", "_")
+        }
+        if (safe.isBlank() || safe == "." || safe == "..") {
+            safe = "model_${System.currentTimeMillis()}.gguf"
+        }
+        return safe.take(120)
+    }
+
     fun sanitizeMediaMarkers(text: String): String {
         return text.replace(MEDIA_MARKER, "").trim()
     }
@@ -52,34 +139,68 @@ object AkhmValidators {
         return inSampleSize.coerceAtLeast(1)
     }
 
-    private fun stripStrayThinkTags(s: String): String {
+    internal fun stripStrayThinkTags(s: String): String {
+        if (s.indexOf('<') == -1 && s.indexOf('[') == -1 && s.indexOf('/') == -1) {
+            return s.trim()
+        }
         var out = s
             .replace("<no_think>", "")
             .replace("</no_think>", "")
-            .replace("/no_think", "")
-            .replace("/think", "")
-        for ((open, close) in THINK_TAG_PAIRS) {
-            out = out.replace(open, "").replace(close, "")
+        if (out.indexOf('/') != -1) {
+            out = out.replace(STANDALONE_THINK_CMD, "")
+        }
+        if (out.indexOf('<') != -1 || out.indexOf('[') != -1) {
+            for ((open, close) in THINK_TAG_PAIRS) {
+                if (out.contains(open)) out = out.replace(open, "")
+                if (out.contains(close)) out = out.replace(close, "")
+            }
         }
         return out.trim()
     }
 
     fun splitThinkingBlocks(raw: String, expectOpenThink: Boolean = false): ThinkSplit {
-        val cleaned = raw.replace("<no_think>", "").replace("</no_think>", "")
+        // Fast path: plain text with no think tag delimiters and not template-opened
+        if (!expectOpenThink && raw.indexOf('<') == -1 && raw.indexOf('[') == -1 && raw.indexOf('/') == -1) {
+            return ThinkSplit("", raw.trim())
+        }
+
+        val cleaned = if (raw.contains("<no_think>") || raw.contains("</no_think>")) {
+            raw.replace("<no_think>", "").replace("</no_think>", "")
+        } else {
+            raw
+        }
 
         for ((open, close) in THINK_TAG_PAIRS) {
-            val start = cleaned.indexOf(open)
-            if (start != -1) {
-                val end = cleaned.indexOf(close, start + open.length)
-                return if (end != -1) {
-                    val thought = stripStrayThinkTags(cleaned.substring(start + open.length, end))
-                    val answer = stripStrayThinkTags(cleaned.substring(0, start) + cleaned.substring(end + close.length))
-                    ThinkSplit(thought, answer)
-                } else {
-                    val thought = stripStrayThinkTags(cleaned.substring(start + open.length))
-                    val answer = stripStrayThinkTags(cleaned.substring(0, start))
-                    ThinkSplit(thought, answer)
+            val firstStart = cleaned.indexOf(open)
+            if (firstStart != -1) {
+                val thoughts = StringBuilder()
+                val answers = StringBuilder()
+                var cursor = 0
+                var start = firstStart
+                while (start != -1) {
+                    if (start > cursor) {
+                        answers.append(cleaned, cursor, start)
+                    }
+                    val end = cleaned.indexOf(close, start + open.length)
+                    if (end != -1) {
+                        if (thoughts.isNotEmpty()) thoughts.append("\n\n")
+                        thoughts.append(cleaned, start + open.length, end)
+                        cursor = end + close.length
+                        start = cleaned.indexOf(open, cursor)
+                    } else {
+                        if (thoughts.isNotEmpty()) thoughts.append("\n\n")
+                        thoughts.append(cleaned, start + open.length, cleaned.length)
+                        cursor = cleaned.length
+                        break
+                    }
                 }
+                if (cursor < cleaned.length) {
+                    answers.append(cleaned, cursor, cleaned.length)
+                }
+                return ThinkSplit(
+                    thinking = stripStrayThinkTags(thoughts.toString()),
+                    answer = stripStrayThinkTags(answers.toString())
+                )
             }
         }
 
@@ -204,9 +325,15 @@ object AkhmValidators {
     }
 
     fun extractDocxXmlText(xmlContent: String, maxChars: Int = 24_000): String {
+        if (DOCTYPE_OR_ENTITY.containsMatchIn(xmlContent)) {
+            throw SecurityException("Blocked unsafe XML containing DOCTYPE or ENTITY declaration.")
+        }
         val sb = StringBuilder()
         val factory = SAXParserFactory.newInstance().apply {
             isNamespaceAware = true
+            runCatching { setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true) }
+            runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
+            runCatching { setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false) }
             runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
             runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
         }

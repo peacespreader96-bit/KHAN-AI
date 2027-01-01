@@ -2,8 +2,8 @@ package com.akhm.app.ui.device
 
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -15,9 +15,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.HorizontalDivider
@@ -31,6 +29,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -41,6 +43,7 @@ import com.akhm.app.R
 import com.akhm.app.data.models.DeviceHealth
 import com.akhm.app.data.models.InferenceMetrics
 import com.akhm.app.data.models.ThinkingCapability
+import com.akhm.app.ui.theme.KhanIcons
 
 data class BenchmarkUiState(
     val running: Boolean = false,
@@ -69,7 +72,12 @@ fun DeviceInfoTab(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text(stringResource(R.string.label_device_information), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        Text(
+            stringResource(R.string.label_device_information),
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.semantics { heading() }
+        )
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 DiagRow("Chipset / SoC", health.socLabel)
@@ -85,7 +93,10 @@ fun DeviceInfoTab(
                     ThinkingCapability.ALWAYS_ON -> "Always On ($thinkingStyle)"
                 }
                 DiagRow("Thinking Capability", thinkDesc)
-                DiagRow("Inference Engine", if (AkhmNative.llmAvailable) "llama.cpp + KleidiAI + mtmd (ARMv8.2)" else "Unavailable")
+                DiagRow(
+                    "Inference Engine",
+                    if (AkhmNative.isLoaded) "llama.cpp + KleidiAI + mtmd (Loaded)" else "llama.cpp + KleidiAI + mtmd (Standby)"
+                )
                 if (lastMetrics != null) {
                     HorizontalDivider()
                     DiagRow("Last TTFT", "${"%.0f".format(lastMetrics.ttftMs)} ms")
@@ -100,7 +111,12 @@ fun DeviceInfoTab(
         }
 
         HorizontalDivider()
-        Text("On-Device Benchmark", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        Text(
+            "On-Device Benchmark",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.semantics { heading() }
+        )
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
@@ -112,12 +128,17 @@ fun DeviceInfoTab(
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 }
                 if (benchmarkState.statusText.isNotBlank()) {
-                    Text(benchmarkState.statusText, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
+                    Text(
+                        benchmarkState.statusText,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+                    )
                 }
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (benchmarkState.running) {
                         Button(onClick = onStopBenchmark, modifier = Modifier.weight(1f)) {
-                            Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Icon(KhanIcons.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
                             Text("Stop", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                         }
@@ -133,7 +154,7 @@ fun DeviceInfoTab(
                         enabled = benchmarkState.lastJsonReport.isNotBlank(),
                         modifier = Modifier.weight(1f)
                     ) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Icon(KhanIcons.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("Copy JSON", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
@@ -142,12 +163,17 @@ fun DeviceInfoTab(
         }
 
         HorizontalDivider()
-        Text(stringResource(R.string.label_application_logs), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        Text(
+            stringResource(R.string.label_application_logs),
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.semantics { heading() }
+        )
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(onClick = onCopyLogs, modifier = Modifier.weight(1f)) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Icon(KhanIcons.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
                         Text(stringResource(R.string.action_copy_logs), maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }

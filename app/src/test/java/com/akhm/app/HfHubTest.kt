@@ -19,6 +19,7 @@ import java.io.File
 import java.io.InputStreamReader
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
@@ -175,6 +176,34 @@ class HfHubTest {
     }
 
     @Test
+    fun hfApiClient_validatesRepoIdCommitShaAndSameOrigin() {
+        assertEquals("Qwen/Qwen3-4B-GGUF", HfApiClient.validateRepoId("Qwen/Qwen3-4B-GGUF"))
+        assertEquals("main", HfApiClient.validateCommitSha("main"))
+        assertEquals("cc69a1f76b99", HfApiClient.validateCommitSha("cc69a1f76b99"))
+
+        var badRepoCaught = false
+        try {
+            HfApiClient.validateRepoId("../evil/repo")
+        } catch (_: IllegalArgumentException) {
+            badRepoCaught = true
+        }
+        assertTrue(badRepoCaught)
+
+        var badShaCaught = false
+        try {
+            HfApiClient.validateCommitSha("main/../../secret")
+        } catch (_: IllegalArgumentException) {
+            badShaCaught = true
+        }
+        assertTrue(badShaCaught)
+
+        assertTrue(HfApiClient.isSameOrigin(URL("https://huggingface.co/a"), URL("https://huggingface.co:443/b")))
+        assertFalse(HfApiClient.isSameOrigin(URL("https://huggingface.co/a"), URL("https://cdn.huggingface.co/b")))
+        assertFalse(HfApiClient.isSameOrigin(URL("https://huggingface.co/a"), URL("http://huggingface.co/b")))
+        assertFalse(HfApiClient.isSameOrigin(URL("http://127.0.0.1:8080/a"), URL("http://127.0.0.1:8081/b")))
+    }
+
+    @Test
     fun downloadEngine_resumesOn206PartialContent_andVerifiesSha256() {
         val payload = makeFakeGgufBytes(16_384)
         val sha = sha256Hex(payload)
@@ -274,7 +303,7 @@ class HfHubTest {
     }
 
     @Test
-    fun downloadEngine_stripsAuthorizationHeaderOnCrossHostRedirect() {
+    fun downloadEngine_stripsAuthorizationHeaderOnCrossOriginOrDifferentPortRedirect() {
         val payload = makeFakeGgufBytes(4_096)
         val originAuthSeen = AtomicReference<String?>()
         val cdnAuthSeen = AtomicReference<String?>()
@@ -288,7 +317,7 @@ class HfHubTest {
                 MiniHttpServer.MiniResponse(
                     status = 302,
                     statusText = "Found",
-                    headers = mapOf("Location" to "http://localhost:${cdnServer.port}/cdn/model.gguf")
+                    headers = mapOf("Location" to "http://127.0.0.1:${cdnServer.port}/cdn/model.gguf")
                 )
             }.use { originServer ->
                 val dest = File(tempFolder.root, "redir.gguf")
@@ -302,7 +331,33 @@ class HfHubTest {
                 )
                 assertTrue("Expected Success, got $res", res is DownloadResult.Success)
                 assertEquals("Bearer hf_super_secret_token_12345", originAuthSeen.get())
-                assertNull("Authorization header MUST be stripped on cross-host redirect!", cdnAuthSeen.get())
+                assertNull("Authorization header MUST be stripped on different-port redirect!", cdnAuthSeen.get())
+            }
+        }
+    }
+
+    @Test
+    fun hfApiClient_stripsAuthorizationOnCrossOriginRedirect() {
+        val originAuth = AtomicReference<String?>()
+        val targetAuth = AtomicReference<String?>()
+        MiniHttpServer { _, headers ->
+            targetAuth.set(headers["authorization"])
+            val body = """{"id":"org/demo","sha":"abc123","downloads":10,"gated":false,"tags":["gguf"]}"""
+            MiniHttpServer.MiniResponse(200, "OK", body = body.toByteArray(StandardCharsets.UTF_8))
+        }.use { target ->
+            MiniHttpServer { _, headers ->
+                originAuth.set(headers["authorization"])
+                MiniHttpServer.MiniResponse(
+                    status = 302,
+                    statusText = "Found",
+                    headers = mapOf("Location" to "http://127.0.0.1:${target.port}/api/models/org/demo")
+                )
+            }.use { origin ->
+                val client = HfApiClient(baseUrl = "http://127.0.0.1:${origin.port}")
+                val detail = client.getRepoDetail("org/demo", token = "hf_secret_12345678")
+                assertEquals("org/demo", detail.repoId)
+                assertEquals("Bearer hf_secret_12345678", originAuth.get())
+                assertNull("API redirect to different port/origin MUST strip Authorization!", targetAuth.get())
             }
         }
     }

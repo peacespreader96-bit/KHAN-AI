@@ -2,8 +2,7 @@ package com.akhm.app.hub
 
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -60,16 +59,56 @@ class HfApiException(val statusCode: Int, override val message: String) : Except
 class HfApiClient(
     private val baseUrl: String = DEFAULT_BASE_URL,
     private val connectTimeoutMs: Int = 15_000,
-    private val readTimeoutMs: Int = 20_000
+    private val readTimeoutMs: Int = 20_000,
+    private val maxResponseBytes: Int = MAX_RESPONSE_BYTES
 ) {
     companion object {
         const val DEFAULT_BASE_URL = "https://huggingface.co"
+        const val MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+        private const val MAX_REDIRECTS = 6
 
+        private val REPO_ID_REGEX = Regex("^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+        private val COMMIT_SHA_REGEX = Regex("^([0-9a-fA-F]{7,64}|main)$")
         private val SHARD_REGEX = Regex("^(.*)-(\\d{5})-of-(\\d{5})\\.gguf$", RegexOption.IGNORE_CASE)
         private val QUANT_REGEX = Regex(
             "(IQ[1-4]_[A-Z0-9_]+|Q[2-8]_[0-9A-Z_]+|BF16|F16|F32|MXFP4|TQ[12]_0)",
             RegexOption.IGNORE_CASE
         )
+
+        fun validateRepoId(repoId: String): String {
+            val trimmed = repoId.trim()
+            if (!REPO_ID_REGEX.matches(trimmed)) {
+                throw IllegalArgumentException("Invalid Hugging Face repository ID: $repoId")
+            }
+            val parts = trimmed.split('/')
+            if (parts.any { it == "." || it == ".." || it.contains("..") }) {
+                throw IllegalArgumentException("Invalid Hugging Face repository ID path segment: $repoId")
+            }
+            return trimmed
+        }
+
+        fun validateCommitSha(commitSha: String): String {
+            val trimmed = commitSha.trim().ifBlank { "main" }
+            if (!COMMIT_SHA_REGEX.matches(trimmed)) {
+                throw IllegalArgumentException("Invalid Hugging Face commit SHA: $commitSha")
+            }
+            return trimmed
+        }
+
+        internal fun effectivePort(url: URL): Int {
+            if (url.port != -1) return url.port
+            return when (url.protocol.lowercase()) {
+                "https" -> 443
+                "http" -> 80
+                else -> -1
+            }
+        }
+
+        internal fun isSameOrigin(a: URL, b: URL): Boolean {
+            return a.protocol.equals(b.protocol, ignoreCase = true) &&
+                a.host.equals(b.host, ignoreCase = true) &&
+                effectivePort(a) == effectivePort(b)
+        }
 
         /**
          * Architectures supported by pinned llama.cpp (cc69a1f76b9990880a6cd7e06e0390260d1f74ab).
@@ -333,67 +372,112 @@ class HfApiClient(
 
     fun searchGgufModels(query: String, limit: Int = 30, token: String = ""): List<HfModelSummary> {
         val enc = URLEncoder.encode(query.trim(), StandardCharsets.UTF_8.name())
-        val url = "${baseUrl.trimEnd('/')}/api/models?search=$enc&filter=gguf&sort=downloads&direction=-1&limit=$limit"
+        val safeLimit = limit.coerceIn(1, 100)
+        val url = "${baseUrl.trimEnd('/')}/api/models?search=$enc&filter=gguf&sort=downloads&direction=-1&limit=$safeLimit"
         val body = httpGetString(url, token)
         return parseSearchResponse(body)
     }
 
     fun getRepoDetail(repoId: String, token: String = ""): HfRepoDetail {
-        val url = "${baseUrl.trimEnd('/')}/api/models/$repoId"
+        val validRepo = validateRepoId(repoId)
+        val url = "${baseUrl.trimEnd('/')}/api/models/$validRepo"
         val body = httpGetString(url, token)
         return parseRepoDetail(body)
     }
 
     fun listRepoFiles(repoId: String, commitSha: String, token: String = ""): List<HfDownloadableItem> {
-        val rev = commitSha.ifBlank { "main" }
-        val url = "${baseUrl.trimEnd('/')}/api/models/$repoId/tree/$rev?recursive=true"
+        val validRepo = validateRepoId(repoId)
+        val rev = validateCommitSha(commitSha)
+        val url = "${baseUrl.trimEnd('/')}/api/models/$validRepo/tree/$rev?recursive=true"
         val body = httpGetString(url, token)
         return parseTreeFiles(body)
     }
 
     fun buildDownloadUrl(repoId: String, commitSha: String, remotePath: String): String {
-        val rev = commitSha.ifBlank { "main" }
-        val encodedPath = remotePath.split('/').joinToString("/") { seg ->
+        val validRepo = validateRepoId(repoId)
+        val rev = validateCommitSha(commitSha)
+        val segments = remotePath.split('/').filter { it.isNotEmpty() }
+        if (segments.isEmpty() || segments.any { it == "." || it == ".." }) {
+            throw IllegalArgumentException("Invalid remote path: $remotePath")
+        }
+        val encodedPath = segments.joinToString("/") { seg ->
             URLEncoder.encode(seg, StandardCharsets.UTF_8.name()).replace("+", "%20")
         }
-        return "${baseUrl.trimEnd('/')}/$repoId/resolve/$rev/$encodedPath"
+        return "${baseUrl.trimEnd('/')}/$validRepo/resolve/$rev/$encodedPath"
     }
 
     private fun httpGetString(urlStr: String, token: String, attempt: Int = 0): String {
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = connectTimeoutMs
-            readTimeout = readTimeoutMs
-            instanceFollowRedirects = true
-            setRequestProperty("Accept", "application/json")
-            setRequestProperty("User-Agent", "KHAN-AI/3.4 (Android)")
-            if (token.isNotBlank()) {
-                setRequestProperty("Authorization", "Bearer ${token.trim()}")
+        val originUrl = URL(urlStr)
+        var currentUrl = originUrl
+        for (hop in 0..MAX_REDIRECTS) {
+            val conn = (currentUrl.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = connectTimeoutMs
+                readTimeout = readTimeoutMs
+                instanceFollowRedirects = false
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("User-Agent", "KHAN-AI/3.5 (Android)")
+                if (token.isNotBlank() && isSameOrigin(originUrl, currentUrl)) {
+                    setRequestProperty("Authorization", "Bearer ${token.trim()}")
+                }
             }
-        }
-        try {
-            val code = conn.responseCode
-            if (code == 429 && attempt < 2) {
-                val retryAfterSec = conn.getHeaderField("Retry-After")?.toLongOrNull()?.coerceIn(1L, 10L) ?: (attempt + 1L) * 2L
+            try {
+                val code = conn.responseCode
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    val loc = conn.getHeaderField("Location")
+                    if (loc.isNullOrBlank()) {
+                        throw HfApiException(code, "Redirect (HTTP $code) missing Location header.")
+                    }
+                    val nextUrl = URL(currentUrl, loc)
+                    if (originUrl.protocol.equals("https", ignoreCase = true) &&
+                        !nextUrl.protocol.equals("https", ignoreCase = true)
+                    ) {
+                        throw HfApiException(code, "Blocked insecure HTTPS-to-${nextUrl.protocol.uppercase()} redirect.")
+                    }
+                    currentUrl = nextUrl
+                    continue
+                }
+                if (code == 429 && attempt < 2) {
+                    val retryAfterSec = conn.getHeaderField("Retry-After")?.toLongOrNull()?.coerceIn(1L, 10L) ?: (attempt + 1L) * 2L
+                    conn.disconnect()
+                    Thread.sleep(retryAfterSec * 1000L)
+                    return httpGetString(urlStr, token, attempt + 1)
+                }
+                if (code == 401 || code == 403) {
+                    throw HfApiException(
+                        code,
+                        "Access denied (HTTP $code). This repository may be gated — accept its license on Hugging Face and add a read token."
+                    )
+                }
+                if (code == 404) {
+                    throw HfApiException(code, "Repository or file not found (HTTP 404).")
+                }
+                if (code !in 200..299) {
+                    throw HfApiException(code, "Hugging Face request failed (HTTP $code).")
+                }
+                val contentLength = conn.contentLengthLong
+                if (contentLength > maxResponseBytes) {
+                    throw HfApiException(code, "Hugging Face response exceeded size limit (${maxResponseBytes / (1024 * 1024)} MB).")
+                }
+                val baos = ByteArrayOutputStream(contentLength.coerceIn(1024L, 65_536L).toInt())
+                val buf = ByteArray(16 * 1024)
+                var total = 0
+                conn.inputStream.use { inp ->
+                    while (true) {
+                        val n = inp.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > maxResponseBytes) {
+                            throw HfApiException(code, "Hugging Face response exceeded size limit (${maxResponseBytes / (1024 * 1024)} MB).")
+                        }
+                        baos.write(buf, 0, n)
+                    }
+                }
+                return baos.toString(StandardCharsets.UTF_8.name())
+            } finally {
                 conn.disconnect()
-                Thread.sleep(retryAfterSec * 1000L)
-                return httpGetString(urlStr, token, attempt + 1)
             }
-            if (code == 401 || code == 403) {
-                throw HfApiException(
-                    code,
-                    "Access denied (HTTP $code). This repository may be gated — accept its license on Hugging Face and add a read token."
-                )
-            }
-            if (code == 404) {
-                throw HfApiException(code, "Repository or file not found (HTTP 404).")
-            }
-            if (code !in 200..299) {
-                throw HfApiException(code, "Hugging Face request failed (HTTP $code).")
-            }
-            return BufferedReader(InputStreamReader(conn.inputStream, StandardCharsets.UTF_8)).use { it.readText() }
-        } finally {
-            conn.disconnect()
         }
+        throw HfApiException(310, "Too many redirects from Hugging Face API.")
     }
 }

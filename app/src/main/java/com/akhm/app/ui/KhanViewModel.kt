@@ -14,15 +14,18 @@ import com.akhm.app.data.models.InferenceMetrics
 import com.akhm.app.data.models.InferenceSettings
 import com.akhm.app.data.models.LocalModel
 import com.akhm.app.data.models.ThinkingCapability
+import com.akhm.app.hub.DownloadEngine
 import com.akhm.app.inference.AkhmCore
 import com.akhm.app.ui.device.BenchmarkUiState
 import com.akhm.app.ui.models.ImportProgressState
 import com.akhm.app.util.AkhmLogger
 import com.akhm.app.util.AkhmValidators
+import com.akhm.app.util.IncrementalUtf8Decoder
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -34,9 +37,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
 import java.io.File
-import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.coroutineContext
 
 data class AppUiState(
     val settings: InferenceSettings = InferenceSettings(),
@@ -59,6 +62,7 @@ data class AppUiState(
     val activeConvId: Long = -1L,
     val messages: List<ChatMessage> = emptyList(),
     val models: List<LocalModel> = emptyList(),
+    val mmprojByModelId: Map<Long, String> = emptyMap(),
     val activeLlm: LocalModel? = null,
     val hasVision: Boolean = false,
     val thinkingCapability: ThinkingCapability = ThinkingCapability.UNSUPPORTED,
@@ -70,7 +74,6 @@ data class AppUiState(
     val llmLoading: Boolean = false,
     val generating: Boolean = false,
     val activeGenId: Long = 0L,
-    val inputText: String = "",
     val pendingAttachments: List<ChatAttachment> = emptyList(),
     val importProgress: ImportProgressState = ImportProgressState(),
     val benchmarkState: BenchmarkUiState = BenchmarkUiState()
@@ -82,12 +85,17 @@ class KhanViewModel(application: Application) : AndroidViewModel(application) {
     private val _uiState = MutableStateFlow(AppUiState())
     val uiState: StateFlow<AppUiState> = _uiState.asStateFlow()
 
+    /** Isolated input flow so keystrokes never trigger full-screen AppUiState recompositions. */
+    private val _inputText = MutableStateFlow("")
+    val inputText: StateFlow<String> = _inputText.asStateFlow()
+
     private val _streamingFlow = MutableStateFlow("")
     val streamingFlow: StateFlow<String> = _streamingFlow.asStateFlow()
 
     private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
 
+    private val sendGuard = AtomicBoolean(false)
     private var saveSettingsJob: Job? = null
     private var importJob: Job? = null
     private var benchmarkJob: Job? = null
@@ -96,11 +104,20 @@ class KhanViewModel(application: Application) : AndroidViewModel(application) {
         hydrateInitial()
     }
 
+    private fun computeMmprojMap(models: List<LocalModel>): Map<Long, String> {
+        val ggufModels = models.filter { it.type == "GGUF" }
+        return buildMap(ggufModels.size) {
+            for (m in ggufModels) {
+                put(m.id, core.resolveMmprojPath(m, models))
+            }
+        }
+    }
+
     private fun hydrateInitial() {
         viewModelScope.launch {
             val loadedSettings = withContext(Dispatchers.IO) { core.loadSettings() }
             val crashedPath = withContext(Dispatchers.IO) { core.checkAndRecordPreviousLoadCrash() }
-            val (convs, convId, msgs, mdls, health, shouldShowWelcome) = withContext(Dispatchers.IO) {
+            val bundle = withContext(Dispatchers.IO) {
                 var cList = core.db.listConversations()
                 val hadMessages = core.db.hasAnyMessage()
                 val hadModels = core.db.hasAnyModel()
@@ -119,20 +136,23 @@ class KhanViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 val mList = core.db.listMessages(cid)
                 val mdlList = core.db.listModels()
+                val mmMap = computeMmprojMap(mdlList)
                 val h = core.inspectDeviceHealth()
-                HydrationBundle(cList, cid, mList, mdlList, h, showWelcome)
+                val logs = AkhmLogger.readRecentLogs()
+                HydrationBundle(cList, cid, mList, mdlList, mmMap, h, showWelcome, logs)
             }
             _uiState.update {
                 it.copy(
                     settings = loadedSettings,
                     settingsLoaded = true,
-                    showWelcomeDialog = shouldShowWelcome,
-                    conversations = convs,
-                    activeConvId = convId,
-                    messages = msgs,
-                    models = mdls,
-                    deviceHealth = health,
-                    logPreview = AkhmLogger.readRecentLogs()
+                    showWelcomeDialog = bundle.showWelcome,
+                    conversations = bundle.conversations,
+                    activeConvId = bundle.activeConvId,
+                    messages = bundle.messages,
+                    models = bundle.models,
+                    mmprojByModelId = bundle.mmprojMap,
+                    deviceHealth = bundle.health,
+                    logPreview = bundle.logs
                 )
             }
             if (!crashedPath.isNullOrBlank()) {
@@ -161,11 +181,20 @@ class KhanViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateInputText(text: String) {
-        _uiState.update { it.copy(inputText = text) }
+        _inputText.value = text
     }
 
     fun removeAttachment(att: ChatAttachment) {
         _uiState.update { it.copy(pendingAttachments = it.pendingAttachments - att) }
+        val path = att.localPath
+        if (path.isNotBlank()) {
+            val referencedInHistory = _uiState.value.messages.any { path in it.imagePaths }
+            if (!referencedInHistory) {
+                viewModelScope.launch(Dispatchers.IO) {
+                    runCatching { File(path).delete() }
+                }
+            }
+        }
     }
 
     fun prepareAttachment(uri: Uri, kind: String) {
@@ -221,7 +250,7 @@ class KhanViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshDb(targetConvId: Long = _uiState.value.activeConvId) {
         viewModelScope.launch {
-            val (convs, cid, msgs, mdls) = withContext(Dispatchers.IO) {
+            val bundle = withContext(Dispatchers.IO) {
                 var cList = core.db.listConversations()
                 val resolvedCid = if (cList.any { it.id == targetConvId }) {
                     targetConvId
@@ -232,14 +261,16 @@ class KhanViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 val mList = core.db.listMessages(resolvedCid)
                 val mdlList = core.db.listModels()
-                DbBundle(cList, resolvedCid, mList, mdlList)
+                val mmMap = computeMmprojMap(mdlList)
+                DbBundle(cList, resolvedCid, mList, mdlList, mmMap)
             }
             _uiState.update {
                 it.copy(
-                    conversations = convs,
-                    activeConvId = cid,
-                    messages = msgs,
-                    models = mdls
+                    conversations = bundle.conversations,
+                    activeConvId = bundle.activeConvId,
+                    messages = bundle.messages,
+                    models = bundle.models,
+                    mmprojByModelId = bundle.mmprojMap
                 )
             }
         }
@@ -247,19 +278,26 @@ class KhanViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshTelemetry() {
         viewModelScope.launch {
-            val health = withContext(Dispatchers.IO) { core.inspectDeviceHealth() }
+            val (health, logs) = withContext(Dispatchers.IO) {
+                core.inspectDeviceHealth() to AkhmLogger.readRecentLogs()
+            }
             _uiState.update {
                 it.copy(
                     deviceHealth = health,
-                    logPreview = AkhmLogger.readRecentLogs()
+                    logPreview = logs
                 )
             }
         }
     }
 
     fun clearLogs() {
-        AkhmLogger.clearLogs(getApplication())
-        _uiState.update { it.copy(logPreview = AkhmLogger.readRecentLogs()) }
+        viewModelScope.launch {
+            val logs = withContext(Dispatchers.IO) {
+                AkhmLogger.clearLogs(getApplication())
+                AkhmLogger.readRecentLogs()
+            }
+            _uiState.update { it.copy(logPreview = logs) }
+        }
     }
 
     fun createNewConversation() {
@@ -281,6 +319,10 @@ class KhanViewModel(application: Application) : AndroidViewModel(application) {
         if (state.llmLoading || state.generating) return
         viewModelScope.launch {
             _uiState.update { it.copy(llmLoading = true) }
+            val wasCrashMarked = withContext(Dispatchers.IO) { core.isModelCrashMarked(model.path) }
+            if (wasCrashMarked) {
+                _snackbarEvents.tryEmit("Note: ${model.name} crashed on a previous load — retrying safely.")
+            }
             val resolvedMmproj = withContext(Dispatchers.IO) { core.resolveMmprojPath(model, state.models) }
             val ok = core.loadLlm(model, state.settings, resolvedMmproj)
             if (ok) {
@@ -375,9 +417,14 @@ class KhanViewModel(application: Application) : AndroidViewModel(application) {
 
     fun sendUserMessage() {
         val state = _uiState.value
-        val rawText = state.inputText.trim()
+        val rawText = _inputText.value.trim()
         if (rawText.isEmpty() && state.pendingAttachments.isEmpty()) return
-        if (state.generating || state.activeConvId < 0L) return
+        if (state.generating || state.llmLoading || state.activeConvId < 0L) return
+        if (state.activeLlm == null) {
+            _snackbarEvents.tryEmit("Load an Active Model first in the Models tab or top bar.")
+            return
+        }
+        if (!sendGuard.compareAndSet(false, true)) return
 
         val atts = state.pendingAttachments
         val images = atts.filter { it.kind == "IMAGE" && it.localPath.isNotBlank() }.map { it.localPath }
@@ -395,39 +442,51 @@ class KhanViewModel(application: Application) : AndroidViewModel(application) {
 
         val convId = state.activeConvId
         val wasEmpty = state.messages.isEmpty()
-        _uiState.update { it.copy(inputText = "", pendingAttachments = emptyList()) }
+        _inputText.value = ""
+        _uiState.update { it.copy(pendingAttachments = emptyList(), generating = true) }
 
         viewModelScope.launch {
-            val (updatedMsgs, updatedConvs) = withContext(Dispatchers.IO) {
-                if (wasEmpty) {
-                    core.db.updateConversationTitle(convId, displayPrompt.take(40))
-                }
-                core.db.insertMessage(
-                    ChatMessage(
-                        conversationId = convId,
-                        role = "user",
-                        content = displayPrompt,
-                        attachmentsSummary = summary,
-                        llmPrompt = fullLlmPrompt,
-                        imagePaths = images
-                    )
+            try {
+                val userMsg = ChatMessage(
+                    conversationId = convId,
+                    role = "user",
+                    content = displayPrompt,
+                    attachmentsSummary = summary,
+                    llmPrompt = fullLlmPrompt,
+                    imagePaths = images
                 )
-                core.db.listMessages(convId) to core.db.listConversations()
+                val (insertedMsg, updatedConvs) = withContext(Dispatchers.IO) {
+                    if (wasEmpty) {
+                        core.db.updateConversationTitle(convId, displayPrompt.take(40))
+                    }
+                    val id = core.db.insertMessage(userMsg)
+                    val convs = if (wasEmpty) core.db.listConversations() else null
+                    userMsg.copy(id = id) to convs
+                }
+                val updatedMsgs = _uiState.value.messages + insertedMsg
+                _uiState.update {
+                    it.copy(
+                        messages = updatedMsgs,
+                        conversations = updatedConvs ?: it.conversations
+                    )
+                }
+                runGenerationLocked(updatedMsgs, convId)
+            } finally {
+                sendGuard.set(false)
             }
-            _uiState.update { it.copy(messages = updatedMsgs, conversations = updatedConvs) }
-            launchGeneration(updatedMsgs, convId)
         }
     }
 
     fun editMessage(msg: ChatMessage) {
         val state = _uiState.value
+        if (state.generating) return
         val keepPaths = msg.imagePaths.toSet()
         val restoredAtts = msg.imagePaths.map { p ->
             ChatAttachment(name = File(p).name, kind = "IMAGE", localPath = p)
         }
+        _inputText.value = msg.content
         _uiState.update {
             it.copy(
-                inputText = msg.content,
                 pendingAttachments = if (restoredAtts.isNotEmpty()) restoredAtts else it.pendingAttachments
             )
         }
@@ -441,21 +500,32 @@ class KhanViewModel(application: Application) : AndroidViewModel(application) {
 
     fun regenerateMessage(msg: ChatMessage) {
         val state = _uiState.value
-        if (state.generating) return
+        if (state.generating || state.llmLoading) return
+        if (state.activeLlm == null) {
+            _snackbarEvents.tryEmit("Load an Active Model first in the Models tab or top bar.")
+            return
+        }
+        if (!sendGuard.compareAndSet(false, true)) return
+
         val convId = state.activeConvId
+        _uiState.update { it.copy(generating = true) }
         viewModelScope.launch {
-            val updatedHistory = withContext(Dispatchers.IO) {
-                core.db.deleteMessagesFrom(convId, msg.id)
-                core.db.listMessages(convId)
+            try {
+                val updatedHistory = withContext(Dispatchers.IO) {
+                    core.db.deleteMessagesFrom(convId, msg.id)
+                    core.db.listMessages(convId)
+                }
+                _uiState.update { it.copy(messages = updatedHistory) }
+                runGenerationLocked(updatedHistory, convId)
+            } finally {
+                sendGuard.set(false)
             }
-            _uiState.update { it.copy(messages = updatedHistory) }
-            launchGeneration(updatedHistory, convId)
         }
     }
 
-    private fun launchGeneration(historyForGen: List<ChatMessage>, convId: Long) {
-        val state = _uiState.value
-        if (state.activeLlm == null) {
+    private suspend fun runGenerationLocked(historyForGen: List<ChatMessage>, convId: Long) {
+        if (_uiState.value.activeLlm == null) {
+            _uiState.update { it.copy(generating = false) }
             _snackbarEvents.tryEmit("Load an Active Model first in the Models tab or top bar.")
             return
         }
@@ -463,63 +533,59 @@ class KhanViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(activeGenId = genId, generating = true) }
         _streamingFlow.value = ""
 
-        viewModelScope.launch {
-            val utf8Accum = ByteArrayOutputStream(1024)
-            var lastUiMs = 0L
-            val tps = core.generateLlm(
-                genId = genId,
-                history = historyForGen,
-                settings = _uiState.value.settings
-            ) { chunk ->
-                utf8Accum.write(chunk)
-                val now = System.currentTimeMillis()
-                if (now - lastUiMs >= 50L) {
-                    lastUiMs = now
-                    if (_uiState.value.activeGenId == genId) {
-                        _streamingFlow.value = utf8Accum.toString("UTF-8")
-                    }
+        val utf8Decoder = IncrementalUtf8Decoder(1024)
+        var lastUiMs = 0L
+        val tps = core.generateLlm(
+            genId = genId,
+            history = historyForGen,
+            settings = _uiState.value.settings
+        ) { chunk ->
+            utf8Decoder.append(chunk)
+            val now = System.currentTimeMillis()
+            val intervalMs = if (utf8Decoder.charLength >= 2000) 100L else 50L
+            if (now - lastUiMs >= intervalMs) {
+                lastUiMs = now
+                if (_uiState.value.activeGenId == genId) {
+                    _streamingFlow.value = utf8Decoder.currentText()
                 }
             }
+        }
+        val finalRaw = utf8Decoder.finish()
+        val cur = _uiState.value
+        val expectOpen = (cur.thinkingCapability == ThinkingCapability.ALWAYS_ON ||
+            (cur.thinkingCapability == ThinkingCapability.TOGGLEABLE && cur.settings.enableThinking)) &&
+            core.lastTemplateOpenedThink
+        val insertedAssistant = if (tps >= 0f && finalRaw.isNotBlank()) {
+            val split = AkhmValidators.splitThinkingBlocks(finalRaw, expectOpen)
+            val assistantMsg = ChatMessage(
+                conversationId = convId,
+                role = "assistant",
+                content = split.answer,
+                thinking = split.thinking,
+                tps = tps
+            )
+            withContext(Dispatchers.IO) {
+                val id = core.db.insertMessage(assistantMsg)
+                assistantMsg.copy(id = id)
+            }
+        } else {
+            null
+        }
 
-            val finalRaw = utf8Accum.toString("UTF-8")
-            val cur = _uiState.value
-            val expectOpen = (cur.thinkingCapability == ThinkingCapability.ALWAYS_ON ||
-                (cur.thinkingCapability == ThinkingCapability.TOGGLEABLE && cur.settings.enableThinking)) &&
-                core.lastTemplateOpenedThink
-            val updatedMsgs = if (tps >= 0f && finalRaw.isNotBlank()) {
-                val split = AkhmValidators.splitThinkingBlocks(finalRaw, expectOpen)
-                // A5: Keep unclosed reasoning in Thinking panel even when max_tokens hit before closing tag
-                withContext(Dispatchers.IO) {
-                    core.db.insertMessage(
-                        ChatMessage(
-                            conversationId = convId,
-                            role = "assistant",
-                            content = split.answer,
-                            thinking = split.thinking,
-                            tps = tps
-                        )
-                    )
-                    core.db.listMessages(convId)
-                }
-            } else {
-                null
-            }
-
-            _uiState.update {
-                it.copy(
-                    generating = false,
-                    lastMetrics = core.lastMetrics,
-                    governorNotice = core.lastGovernorNotice,
-                    messages = updatedMsgs ?: it.messages
-                )
-            }
-            _streamingFlow.value = ""
-            if (tps < 0f) {
-                val detail = core.lastNativeError().ifBlank { "Ensure a GGUF model is loaded." }
-                _snackbarEvents.tryEmit("Generation error: $detail")
-            } else if (finalRaw.isBlank()) {
-                _snackbarEvents.tryEmit("Model returned empty output. Try toggling Thinking Off or reloading.")
-            }
+        _uiState.update {
+            it.copy(
+                generating = false,
+                lastMetrics = core.lastMetrics,
+                governorNotice = core.lastGovernorNotice,
+                messages = if (insertedAssistant != null) it.messages + insertedAssistant else it.messages
+            )
+        }
+        _streamingFlow.value = ""
+        if (tps < 0f) {
+            val detail = core.lastNativeError().ifBlank { "Ensure a GGUF model is loaded." }
+            _snackbarEvents.tryEmit("Generation error: $detail")
+        } else if (finalRaw.isBlank()) {
+            _snackbarEvents.tryEmit("Model returned empty output. Try toggling Thinking Off or reloading.")
         }
     }
 
@@ -532,7 +598,7 @@ class KhanViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(benchmarkState = BenchmarkUiState(running = true, statusText = "Computing model SHA-256...")) }
             try {
                 val sha256 = withContext(Dispatchers.IO) {
-                    active.sha256.ifBlank { computeFileSha256(File(active.path)) }
+                    active.sha256.ifBlank { DownloadEngine.computeSha256(File(active.path)) }
                 }
                 val benchSettings = state.settings.copy(temp = 0.0f, maxTokens = 128, enableThinking = false)
                 val fixedPrompt = "Explain in three clear sentences how local on-device AI inference protects user privacy."
@@ -543,6 +609,7 @@ class KhanViewModel(application: Application) : AndroidViewModel(application) {
 
                 // 1 warm-up + 3 measured runs
                 for (runIdx in 0..3) {
+                    coroutineContext.ensureActive()
                     val label = if (runIdx == 0) "Warm-up" else "Measured run $runIdx/3"
                     _uiState.update { it.copy(benchmarkState = it.benchmarkState.copy(statusText = "$label (cold prompt)...")) }
                     val genId1 = core.nextGenId()
@@ -555,6 +622,7 @@ class KhanViewModel(application: Application) : AndroidViewModel(application) {
                     peakPssKb = maxOf(peakPssKb, mi.totalPss)
 
                     if (runIdx > 0 && m1 != null) {
+                        coroutineContext.ensureActive()
                         _uiState.update { it.copy(benchmarkState = it.benchmarkState.copy(statusText = "$label (follow-up)...")) }
                         val genId2 = core.nextGenId()
                         val msg2 = msg1 + listOf(
@@ -617,25 +685,13 @@ class KhanViewModel(application: Application) : AndroidViewModel(application) {
 
     fun stopBenchmark() {
         benchmarkJob?.cancel()
-        core.stopLlm(Long.MAX_VALUE)
+        core.stopLlm(0L)
         _uiState.update { it.copy(benchmarkState = it.benchmarkState.copy(running = false, statusText = "Benchmark stopped.")) }
-    }
-
-    private fun computeFileSha256(file: File): String {
-        val md = MessageDigest.getInstance("SHA-256")
-        file.inputStream().use { inp ->
-            val buf = ByteArray(1024 * 1024)
-            var n: Int
-            while (inp.read(buf).also { n = it } != -1) {
-                md.update(buf, 0, n)
-            }
-        }
-        return md.digest().joinToString("") { "%02x".format(it) }
     }
 
     override fun onCleared() {
         super.onCleared()
-        core.shutdownAsync()
+        core.shutdownAsync(releaseExecutor = true)
     }
 }
 
@@ -644,13 +700,16 @@ private data class HydrationBundle(
     val activeConvId: Long,
     val messages: List<ChatMessage>,
     val models: List<LocalModel>,
+    val mmprojMap: Map<Long, String>,
     val health: DeviceHealth,
-    val showWelcome: Boolean
+    val showWelcome: Boolean,
+    val logs: String
 )
 
 private data class DbBundle(
     val conversations: List<Conversation>,
     val activeConvId: Long,
     val messages: List<ChatMessage>,
-    val models: List<LocalModel>
+    val models: List<LocalModel>,
+    val mmprojMap: Map<Long, String>
 )
