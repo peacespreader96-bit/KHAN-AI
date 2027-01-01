@@ -11,10 +11,9 @@ set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -O3 -fomit-frame-pointer -ffunction-sections -fdata-sections -DNDEBUG")
 set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -fomit-frame-pointer -ffunction-sections -fdata-sections -fvisibility-inlines-hidden -DNDEBUG")
 
-# --- Maximum-speed ARMv8.2-A (Cortex-A76/A78: dotprod+fp16, no i8mm SIGILL) ---
+# --- Portable ARM64 + KleidiAI runtime dispatch (zero SIGILL on ARMv8.0, full dotprod/i8mm speed on ARMv8.2+) ---
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
-set(GGML_CPU_ARM_ARCH "armv8.2-a+dotprod+fp16" CACHE STRING "" FORCE)
 set(GGML_CPU_KLEIDIAI ON CACHE BOOL "" FORCE)
 set(GGML_CPU_REPACK ON CACHE BOOL "" FORCE)
 set(GGML_OPENMP OFF CACHE BOOL "" FORCE)

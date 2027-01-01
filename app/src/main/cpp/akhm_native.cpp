@@ -2,6 +2,7 @@
 #include <android/log.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sched.h>
 
 #include <algorithm>
 #include <atomic>
@@ -139,10 +140,11 @@ static bool ends_with_str(const std::string& s, const std::string& suffix) {
            s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
-static std::vector<int> detect_big_core_indices() {
+static std::vector<int> detect_big_core_indices(long long* out_max_khz = nullptr) {
     std::vector<std::pair<int, long long>> freqs;
     freqs.reserve(16);
     long long max_freq = 0;
+    long long min_freq = std::numeric_limits<long long>::max();
     for (int cpu = 0; cpu < 16; ++cpu) {
         std::string path = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/cpufreq/cpuinfo_max_freq";
         std::ifstream f(path);
@@ -150,17 +152,32 @@ static std::vector<int> detect_big_core_indices() {
         if (f >> khz && khz > 0) {
             freqs.emplace_back(cpu, khz);
             if (khz > max_freq) max_freq = khz;
+            if (khz < min_freq) min_freq = khz;
         }
     }
+    if (out_max_khz) *out_max_khz = max_freq;
     std::vector<int> big;
     if (max_freq <= 0) return big;
-    const long long threshold = (max_freq * 85LL) / 100LL;
+    // Include Prime + Performance cores (>= 78% of peak freq) on tri-cluster SoCs;
+    // on homogeneous SoCs (max == min), include all cores.
+    const long long threshold = (max_freq > min_freq) ? (max_freq * 78LL) / 100LL : 0LL;
     for (const auto& kv : freqs) {
         if (kv.second >= threshold && kv.first < GGML_MAX_N_THREADS) {
             big.push_back(kv.first);
         }
     }
     return big;
+}
+
+static void pin_current_thread_to_cores(const std::vector<int>& cores) {
+    if (cores.empty()) return;
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    for (int id : cores) {
+        if (id >= 0 && id < CPU_SETSIZE) CPU_SET(id, &cpuset);
+    }
+    // Best-effort: ignore EPERM/EINVAL from SELinux or thermally offlined cores
+    (void)::sched_setaffinity(0, sizeof(cpuset), &cpuset);
 }
 
 static void advise_gguf_readahead(const std::string& path) {
@@ -424,6 +441,22 @@ std::string erase_all_substring(std::string s, const std::string& needle) {
 
 extern "C" {
 
+JNIEXPORT jintArray JNICALL
+Java_com_akhm_app_AkhmNative_nativeLlmCpuTopology(JNIEnv* env, jobject /*thiz*/) {
+    long long max_khz = 0;
+    const auto big = detect_big_core_indices(&max_khz);
+    long n_cpus = ::sysconf(_SC_NPROCESSORS_CONF);
+    if (n_cpus <= 0) n_cpus = 1;
+    jint vals[3] = {
+        static_cast<jint>(n_cpus),
+        static_cast<jint>(big.size()),
+        static_cast<jint>(max_khz / 1000LL)
+    };
+    jintArray arr = env->NewIntArray(3);
+    if (arr) env->SetIntArrayRegion(arr, 0, 3, vals);
+    return arr;
+}
+
 JNIEXPORT jboolean JNICALL
 Java_com_akhm_app_AkhmNative_nativeLlmLoad(
     JNIEnv* env, jobject /*thiz*/,
@@ -433,7 +466,9 @@ Java_com_akhm_app_AkhmNative_nativeLlmLoad(
     jint n_threads,
     jint n_threads_batch,
     jboolean use_mmap,
-    jboolean kv_q8,
+    jint kv_mode,
+    jboolean flash_attn,
+    jboolean pin_big_cores,
     jint vision_max_tokens,
     jint exp_poll,
     jint exp_ubatch
@@ -485,23 +520,40 @@ Java_com_akhm_app_AkhmNative_nativeLlmLoad(
     cparams.offload_kqv = false;
     cparams.op_offload = false;
     cparams.no_perf = true;
-    cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    const ggml_type req_kv = (kv_mode == 2) ? GGML_TYPE_Q4_0
+                           : (kv_mode == 1) ? GGML_TYPE_Q8_0
+                           : GGML_TYPE_F16;
+    const llama_flash_attn_type req_fa = flash_attn
+        ? LLAMA_FLASH_ATTN_TYPE_ENABLED
+        : LLAMA_FLASH_ATTN_TYPE_DISABLED;
 
-    if (kv_q8) {
-        cparams.type_k = GGML_TYPE_Q8_0;
-        cparams.type_v = GGML_TYPE_Q8_0;
-    } else {
-        cparams.type_k = GGML_TYPE_F16;
-        cparams.type_v = GGML_TYPE_F16;
-    }
+    struct KvAttempt {
+        llama_flash_attn_type fa;
+        ggml_type tk;
+        ggml_type tv;
+        const char* label;
+    };
+    const KvAttempt attempts[] = {
+        // Quantized V requires Flash Attention; if FA is disabled, keep K quantized and V=F16
+        { req_fa, req_kv, (flash_attn || req_kv == GGML_TYPE_F16) ? req_kv : GGML_TYPE_F16,
+          (kv_mode == 2) ? "Q4_0" : (kv_mode == 1) ? "Q8_0" : "F16" },
+        { LLAMA_FLASH_ATTN_TYPE_ENABLED,  GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, "Q8_0+FA" },
+        { LLAMA_FLASH_ATTN_TYPE_DISABLED, GGML_TYPE_Q8_0, GGML_TYPE_F16,  "K_Q8+V_F16" },
+        { LLAMA_FLASH_ATTN_TYPE_AUTO,     GGML_TYPE_F16,  GGML_TYPE_F16,  "F16+AUTO" },
+    };
 
-    llama_context* ctx = llama_init_from_model(model, cparams);
-    if (!ctx) {
-        LOGE("llama_init_from_model failed (kv_q8=%d); retrying with AUTO flash_attn + F16 KV", kv_q8 ? 1 : 0);
-        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
-        cparams.type_k = GGML_TYPE_F16;
-        cparams.type_v = GGML_TYPE_F16;
+    llama_context* ctx = nullptr;
+    const char* active_kv_label = "F16";
+    for (const auto& a : attempts) {
+        cparams.flash_attn_type = a.fa;
+        cparams.type_k = a.tk;
+        cparams.type_v = a.tv;
         ctx = llama_init_from_model(model, cparams);
+        if (ctx) {
+            active_kv_label = a.label;
+            break;
+        }
+        LOGE("llama_init_from_model failed (%s); falling back", a.label);
     }
     if (!ctx) {
         set_last_error("Failed to allocate context (try lowering Context Length).");
@@ -518,18 +570,25 @@ Java_com_akhm_app_AkhmNative_nativeLlmLoad(
     ggml_threadpool_params tpp_gen = ggml_threadpool_params_default(gen_threads);
     tpp_gen.prio = GGML_SCHED_PRIO_HIGH;
     tpp_gen.poll = safe_poll;
-    if (!big_cores.empty() && static_cast<size_t>(gen_threads) <= big_cores.size()) {
+    if (pin_big_cores && !big_cores.empty() && static_cast<size_t>(gen_threads) <= big_cores.size()) {
         std::memset(tpp_gen.cpumask, 0, sizeof(tpp_gen.cpumask));
         for (int i = 0; i < gen_threads; ++i) {
             tpp_gen.cpumask[big_cores[static_cast<size_t>(i)]] = true;
         }
         tpp_gen.strict_cpu = true;
+        pin_current_thread_to_cores(big_cores);
     }
 
     const int fast_batch_threads = std::min(batch_threads, std::max(gen_threads, 4));
     ggml_threadpool_params tpp_batch = ggml_threadpool_params_default(fast_batch_threads);
     tpp_batch.prio = GGML_SCHED_PRIO_HIGH;
     tpp_batch.poll = safe_poll;
+    if (pin_big_cores && !big_cores.empty()) {
+        std::memset(tpp_batch.cpumask, 0, sizeof(tpp_batch.cpumask));
+        for (int id : big_cores) {
+            if (id >= 0 && id < GGML_MAX_N_THREADS) tpp_batch.cpumask[id] = true;
+        }
+    }
     tpp_batch.strict_cpu = false;
 
     ggml_threadpool_t tp_gen = ggml_threadpool_new(&tpp_gen);
@@ -537,7 +596,7 @@ Java_com_akhm_app_AkhmNative_nativeLlmLoad(
     if (tp_gen && tp_batch) {
         llama_attach_threadpool(ctx, tp_gen, tp_batch);
         LOGI("Attached threadpools: gen=%d (strict_big=%d, poll=%d), batch=%d (poll=%d), kv=%s",
-             gen_threads, tpp_gen.strict_cpu ? 1 : 0, safe_poll, fast_batch_threads, safe_poll, kv_q8 ? "Q8_0" : "F16");
+             gen_threads, tpp_gen.strict_cpu ? 1 : 0, safe_poll, fast_batch_threads, safe_poll, active_kv_label);
     } else {
         if (tp_gen) { ggml_threadpool_free(tp_gen); tp_gen = nullptr; }
         if (tp_batch) { ggml_threadpool_free(tp_batch); tp_batch = nullptr; }

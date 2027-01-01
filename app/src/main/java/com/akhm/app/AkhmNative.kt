@@ -7,6 +7,10 @@ fun interface TokenCallback {
 }
 
 object AkhmNative {
+    const val KV_F16 = 0
+    const val KV_Q8_0 = 1
+    const val KV_Q4_0 = 2
+
     @Volatile
     private var loadState: Int = 0 // 0 = unloaded, 1 = loaded, -1 = failed
 
@@ -46,12 +50,15 @@ object AkhmNative {
         nThreads: Int,
         nThreadsBatch: Int,
         useMmap: Boolean,
-        kvQ8: Boolean,
+        kvMode: Int,
+        flashAttn: Boolean,
+        pinBigCores: Boolean,
         visionMaxTokens: Int,
         expPoll: Int,
         expUbatch: Int
     ): Boolean
 
+    external fun nativeLlmCpuTopology(): IntArray
     external fun nativeLlmUnload()
     external fun nativeLlmTrimCache()
     external fun nativeLlmStop(genId: Long)

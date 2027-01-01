@@ -480,4 +480,51 @@ object KhanIcons {
             }
         }
     }
+
+    val Mic: ImageVector by lazy {
+        icon("Khan.Mic") {
+            path(fill = fill) {
+                moveTo(12f, 14f)
+                curveTo(13.66f, 14f, 15f, 12.66f, 15f, 11f)
+                verticalLineTo(5f)
+                curveTo(15f, 3.34f, 13.66f, 2f, 12f, 2f)
+                reflectiveCurveTo(9f, 3.34f, 9f, 5f)
+                verticalLineTo(11f)
+                curveTo(9f, 12.66f, 10.34f, 14f, 12f, 14f)
+                close()
+                moveTo(17f, 11f)
+                curveTo(17f, 13.76f, 14.76f, 16f, 12f, 16f)
+                reflectiveCurveTo(7f, 13.76f, 7f, 11f)
+                horizontalLineTo(5f)
+                curveTo(5f, 14.53f, 7.61f, 17.43f, 11f, 17.92f)
+                verticalLineTo(21f)
+                horizontalLineTo(13f)
+                verticalLineTo(17.92f)
+                curveTo(16.39f, 17.43f, 19f, 14.53f, 19f, 11f)
+                horizontalLineTo(17f)
+                close()
+            }
+        }
+    }
+
+    val Videocam: ImageVector by lazy {
+        icon("Khan.Videocam") {
+            path(fill = fill) {
+                moveTo(17f, 10.5f)
+                verticalLineTo(7f)
+                curveTo(17f, 6.45f, 16.55f, 6f, 16f, 6f)
+                horizontalLineTo(4f)
+                curveTo(3.45f, 6f, 3f, 6.45f, 3f, 7f)
+                verticalLineTo(17f)
+                curveTo(3f, 17.55f, 3.45f, 18f, 4f, 18f)
+                horizontalLineTo(16f)
+                curveTo(16.55f, 18f, 17f, 17.55f, 17f, 17f)
+                verticalLineTo(13.5f)
+                lineTo(21f, 17.5f)
+                verticalLineTo(6.5f)
+                lineTo(17f, 10.5f)
+                close()
+            }
+        }
+    }
 }

@@ -63,7 +63,10 @@ data class LoadedModelConfig(
     val genThreads: Int,
     val batchThreads: Int,
     val expPoll: Int,
-    val expUbatch: Int
+    val expUbatch: Int,
+    val kvMode: Int = 1,
+    val flashAttn: Boolean = true,
+    val pinBigCores: Boolean = true
 )
 
 class AkhmCore(private val context: Context) {
@@ -221,7 +224,11 @@ class AkhmCore(private val context: Context) {
             expGenThreads = prefs.getInt("exp_gen_threads", 0),
             expBatchThreads = prefs.getInt("exp_batch_threads", 0),
             expPoll = prefs.getInt("exp_poll", 50),
-            expUbatch = prefs.getInt("exp_ubatch", 0)
+            expUbatch = prefs.getInt("exp_ubatch", 0),
+            kvMode = prefs.getInt("kv_mode_v35", if (prefs.getBoolean("kv_q8_v31", false)) 1 else 1),
+            flashAttn = prefs.getBoolean("flash_attn_v35", true),
+            pinBigCores = prefs.getBoolean("pin_big_cores_v35", true),
+            useLanBridge = prefs.getBoolean("use_lan_bridge_v35", false)
         )
     }
 
@@ -243,6 +250,10 @@ class AkhmCore(private val context: Context) {
             .putInt("exp_batch_threads", s.expBatchThreads)
             .putInt("exp_poll", s.expPoll)
             .putInt("exp_ubatch", s.expUbatch)
+            .putInt("kv_mode_v35", s.kvMode)
+            .putBoolean("flash_attn_v35", s.flashAttn)
+            .putBoolean("pin_big_cores_v35", s.pinBigCores)
+            .putBoolean("use_lan_bridge_v35", s.useLanBridge)
             .apply()
     }
 
@@ -254,6 +265,9 @@ class AkhmCore(private val context: Context) {
             cfg.visionMaxTokens != s.visionMaxTokens ||
             cfg.expPoll != s.expPoll ||
             cfg.expUbatch != s.expUbatch ||
+            cfg.kvMode != s.kvMode ||
+            cfg.flashAttn != s.flashAttn ||
+            cfg.pinBigCores != s.pinBigCores ||
             (s.expGenThreads > 0 && cfg.genThreads != s.expGenThreads) ||
             (s.expBatchThreads > 0 && cfg.batchThreads != s.expBatchThreads)
     }
@@ -674,6 +688,11 @@ class AkhmCore(private val context: Context) {
 
         setLoadingSentinel(model.path)
         val ok = try {
+            val effectiveKvMode = when {
+                settings.kvMode == AkhmNative.KV_Q4_0 -> AkhmNative.KV_Q4_0
+                budget.useKvQ8 || settings.kvMode == AkhmNative.KV_Q8_0 -> AkhmNative.KV_Q8_0
+                else -> AkhmNative.KV_F16
+            }
             AkhmNative.nativeLlmLoad(
                 modelPath = model.path,
                 mmprojPath = effectiveMmproj,
@@ -681,7 +700,9 @@ class AkhmCore(private val context: Context) {
                 nThreads = genT,
                 nThreadsBatch = batchT,
                 useMmap = settings.useMmap,
-                kvQ8 = budget.useKvQ8,
+                kvMode = effectiveKvMode,
+                flashAttn = settings.flashAttn,
+                pinBigCores = settings.pinBigCores,
                 visionMaxTokens = settings.visionMaxTokens,
                 expPoll = settings.expPoll,
                 expUbatch = settings.expUbatch
@@ -962,5 +983,39 @@ class AkhmCore(private val context: Context) {
         const val MAX_PDF_PARSE_MS = 10_000L           // 10 s PDF parse time cap
         private const val MAX_RGB_CACHE_ENTRIES = 4
         private const val MAX_RGB_CACHE_BYTES = 8L * 1024 * 1024 // 8 MB RGB cache budget
+    }
+
+    fun loadLanConfig(): com.akhm.app.net.LanBridgeConfig = com.akhm.app.net.LanBridgeConfig(
+        baseUrl = prefs.getString("lan_base_url_v35", "") ?: "",
+        apiKey = prefs.getString("lan_api_key_v35", "") ?: "",
+        modelId = prefs.getString("lan_model_id_v35", "") ?: ""
+    )
+
+    fun saveLanConfig(cfg: com.akhm.app.net.LanBridgeConfig) {
+        prefs.edit()
+            .putString("lan_base_url_v35", cfg.baseUrl.trim())
+            .putString("lan_api_key_v35", cfg.apiKey.trim())
+            .putString("lan_model_id_v35", cfg.modelId.trim())
+            .apply()
+    }
+
+    fun loadToolConfig(): com.akhm.app.tools.KhanToolConfig = com.akhm.app.tools.KhanToolConfig(
+        calculator = prefs.getBoolean("tool_calc_v35", true),
+        dateTime = prefs.getBoolean("tool_datetime_v35", true),
+        deviceInfo = prefs.getBoolean("tool_device_v35", false),
+        knowledgeBase = prefs.getBoolean("tool_kb_v35", true),
+        webSearch = prefs.getBoolean("tool_web_v35", false),
+        readWebPage = prefs.getBoolean("tool_readpage_v35", false)
+    )
+
+    fun saveToolConfig(cfg: com.akhm.app.tools.KhanToolConfig) {
+        prefs.edit()
+            .putBoolean("tool_calc_v35", cfg.calculator)
+            .putBoolean("tool_datetime_v35", cfg.dateTime)
+            .putBoolean("tool_device_v35", cfg.deviceInfo)
+            .putBoolean("tool_kb_v35", cfg.knowledgeBase)
+            .putBoolean("tool_web_v35", cfg.webSearch)
+            .putBoolean("tool_readpage_v35", cfg.readWebPage)
+            .apply()
     }
 }

@@ -22,7 +22,11 @@ data class InferenceSettings(
     val expGenThreads: Int = 0, // 0 = adaptive governor
     val expBatchThreads: Int = 0, // 0 = adaptive governor
     val expPoll: Int = 50,
-    val expUbatch: Int = 0 // 0 = auto
+    val expUbatch: Int = 0, // 0 = auto
+    val kvMode: Int = 1, // 0 = F16, 1 = Q8_0, 2 = Q4_0
+    val flashAttn: Boolean = true,
+    val pinBigCores: Boolean = true,
+    val useLanBridge: Boolean = false
 )
 
 data class LocalModel(
