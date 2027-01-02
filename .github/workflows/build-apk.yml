@@ -62,13 +62,10 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | base64 -d > "${RUNNER_TEMP}/khan-release.jks"
-            gradle :app:assembleRelease --no-daemon \
-              -PKEYSTORE_FILE="${RUNNER_TEMP}/khan-release.jks" \
-              -PKEYSTORE_PASSWORD="${KEYSTORE_PASSWORD}" \
-              -PKEY_ALIAS="${KEY_ALIAS}" \
-              -PKEY_PASSWORD="${KEY_PASSWORD}"
-            rm -f "${RUNNER_TEMP}/khan-release.jks"
+            export KEYSTORE_FILE="${RUNNER_TEMP}/khan-release.jks"
+            echo "$KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_FILE"
+            gradle :app:assembleRelease --no-daemon
+            rm -f "$KEYSTORE_FILE"
           else
             echo "KEYSTORE_BASE64 secret not set; skipping signed release APK."
           fi
@@ -99,7 +96,7 @@ jobs:
           mkdir -p "${RUNNER_TEMP}/so_check"
           unzip -o -j "$APK" "lib/arm64-v8a/libakhm_llm.so" "lib/arm64-v8a/libakhm_sd.so" -d "${RUNNER_TEMP}/so_check"
           for LIB in libakhm_llm.so libakhm_sd.so; do
-            NON_JNI=$("$LLVM_NM" -D --defined-only "${RUNNER_TEMP}/so_check/${LIB}" | awk '{print $3}' | grep -vE '^(Java_|JNI_OnLoad|JNI_OnUnload|__bss_start|_edata|_end)$' || true)
+            NON_JNI=$("$LLVM_NM" -D --defined-only "${RUNNER_TEMP}/so_check/${LIB}" | awk '{print $3}' | grep -vE '^(Java_.*|JNI_OnLoad|JNI_OnUnload|__bss_start|_edata|_end)$' || true)
             if [ -n "$NON_JNI" ]; then
               echo "Unexpected non-JNI exports in $LIB:"
               echo "$NON_JNI"
