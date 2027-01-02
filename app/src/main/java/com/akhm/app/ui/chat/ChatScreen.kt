@@ -1,16 +1,11 @@
 package com.akhm.app.ui.chat
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
-import android.content.Intent
-import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.util.LruCache
-import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,624 +15,561 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Send
-import androidx.compose.material.icons.filled.AttachFile
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material3.AssistChip
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.ArrowUpward
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Stop
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
-import com.akhm.app.R
-import com.akhm.app.data.models.ChatAttachment
+import androidx.compose.ui.unit.sp
 import com.akhm.app.data.models.ChatMessage
-import com.akhm.app.util.AkhmLogger
-import com.akhm.app.util.AkhmValidators
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.withContext
+import com.akhm.app.ui.KhanUiState
+import com.akhm.app.ui.theme.KhanColors
 import java.io.File
 
-object ThumbnailCache {
-    private val cache = object : LruCache<String, Bitmap>(8 * 1024) {
-        override fun sizeOf(key: String, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
-    }
-
-    fun get(key: String): Bitmap? = cache.get(key)
-
-    suspend fun load(path: String, maxDim: Int): Bitmap? {
-        val key = "$path#$maxDim"
-        cache.get(key)?.let { return it }
-        return withContext(Dispatchers.IO) {
-            decodeThumbSafe(path, maxDim)?.also { bmp ->
-                cache.put(key, bmp)
-            }
-        }
-    }
-
-    fun clear() {
-        cache.evictAll()
-    }
-}
-
-private sealed interface MdBlock {
-    data class Code(val lang: String, val code: String) : MdBlock
-    data class RichText(val text: AnnotatedString) : MdBlock
-}
-
+/**
+ * Single-screen OLED #060908 chat surface.
+ * - Zero top bar, zero drawer button, zero bottom nav.
+ * - Borderless AI replies, #161A18 user bubbles, inline images (long-press: Save or Share).
+ * - Swipe right anywhere on chat (excluding left 36dp Android Back edge) opens Chats.
+ * - Bottom bar: [+] [input] [send/stop].
+ */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun ChatTab(
-    messages: List<ChatMessage>,
-    generating: Boolean,
-    llmLoading: Boolean,
-    streamingFlow: StateFlow<String>,
-    expectOpenThink: Boolean,
-    thinkingActive: Boolean,
-    inputText: String,
-    onInputChange: (String) -> Unit,
-    attachments: List<ChatAttachment>,
-    onRemoveAttachment: (ChatAttachment) -> Unit,
-    onOpenAttach: () -> Unit,
-    onSend: () -> Unit,
+fun ChatScreen(
+    state: KhanUiState,
+    onOpenActionSheet: () -> Unit,
+    onOpenChats: () -> Unit,
+    onImportModel: () -> Unit,
+    onSend: (String) -> Unit,
     onStop: () -> Unit,
-    onCopy: (String) -> Unit,
-    onShare: (String) -> Unit,
-    onEdit: (ChatMessage) -> Unit,
-    onRegenerate: (ChatMessage) -> Unit
+    onRemoveAttachment: (Int) -> Unit,
+    onCopySpeedReport: () -> Unit,
+    onSaveImage: (String) -> Unit,
+    onShareImage: (String) -> Unit,
+    onDismissNotice: () -> Unit
 ) {
+    var inputText by remember { mutableStateOf("") }
+    var imageActionTarget by remember { mutableStateOf<String?>(null) }
     val listState = rememberLazyListState()
-    val isNearBottom by remember {
-        derivedStateOf {
-            val total = listState.layoutInfo.totalItemsCount
-            if (total <= 2) true
-            else {
-                val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-                (total - 1 - lastVisible) <= 2
-            }
+    val edgeGuardPx = with(LocalDensity.current) { 36.dp.toPx() }
+    val swipeTriggerPx = with(LocalDensity.current) { 72.dp.toPx() }
+
+    LaunchedEffect(state.messages.size, state.streamingPlainText.length) {
+        val totalItems = state.messages.size + if (state.isGenerating) 1 else 0
+        if (totalItems > 0) {
+            listState.scrollToItem(totalItems - 1)
         }
     }
 
-    LaunchedEffect(messages.size, generating) {
-        val total = listState.layoutInfo.totalItemsCount
-        if (total > 0 && isNearBottom) {
-            listState.scrollToItem(total - 1, scrollOffset = 100_000)
-        }
-    }
-
-    Column(modifier = Modifier.fillMaxSize()) {
-        if (llmLoading) {
-            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-        }
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            if (messages.isEmpty() && !generating) {
-                item(key = "empty_card", contentType = "empty_card") {
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-                        modifier = Modifier.fillMaxWidth().padding(top = 24.dp)
-                    ) {
-                        Column(modifier = Modifier.padding(18.dp)) {
-                            Text(
-                                stringResource(R.string.chat_empty_title),
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Spacer(Modifier.height(6.dp))
-                            Text(
-                                stringResource(R.string.chat_empty_body),
-                                style = MaterialTheme.typography.bodyMedium
-                            )
-                        }
-                    }
-                }
-            }
-            items(
-                items = messages,
-                key = { it.id },
-                contentType = { it.role }
-            ) { msg ->
-                MessageBubble(
-                    msg = msg,
-                    onCopy = onCopy,
-                    onShare = onShare,
-                    onEdit = onEdit,
-                    onRegenerate = onRegenerate
-                )
-            }
-            if (generating) {
-                item(key = "streaming_bubble", contentType = "streaming") {
-                    StreamingAssistantBubble(
-                        streamingFlow = streamingFlow,
-                        expectOpenThink = expectOpenThink,
-                        thinkingActive = thinkingActive,
-                        onTextGrew = {
-                            if (isNearBottom) {
-                                val total = listState.layoutInfo.totalItemsCount
-                                if (total > 0) {
-                                    listState.scrollToItem(total - 1, scrollOffset = 100_000)
-                                }
-                            }
-                        }
-                    )
-                }
-            }
-        }
-
-        if (attachments.isNotEmpty()) {
-            LazyRow(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                items(attachments, key = { "${it.kind}:${it.localPath}:${it.name}" }) { att ->
-                    if (att.kind == "IMAGE" && att.localPath.isNotBlank()) {
-                        val thumb by produceState<Bitmap?>(initialValue = ThumbnailCache.get("${att.localPath}#160"), att.localPath) {
-                            if (value == null) value = ThumbnailCache.load(att.localPath, 160)
-                        }
-                        Box(modifier = Modifier.size(64.dp)) {
-                            if (thumb != null) {
-                                Image(
-                                    bitmap = thumb!!.asImageBitmap(),
-                                    contentDescription = att.name,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(10.dp))
-                                )
-                            }
-                            Surface(
-                                color = Color.Black.copy(alpha = 0.65f),
-                                shape = RoundedCornerShape(999.dp),
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .padding(2.dp)
-                                    .size(24.dp)
-                                    .clickable { onRemoveAttachment(att) }
-                            ) {
-                                Icon(Icons.Default.Close, contentDescription = "Remove attachment", tint = Color.White, modifier = Modifier.padding(3.dp))
-                            }
-                        }
-                    } else {
-                        AssistChip(
-                            onClick = { onRemoveAttachment(att) },
-                            label = { Text("[${att.kind}] ${att.name}", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                            trailingIcon = { Icon(Icons.Default.Close, contentDescription = "Remove attachment", modifier = Modifier.size(16.dp)) }
-                        )
-                    }
-                }
-            }
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(onClick = onOpenAttach, enabled = !generating) {
-                Icon(Icons.Default.AttachFile, contentDescription = stringResource(R.string.cd_attach_file))
-            }
-            OutlinedTextField(
-                value = inputText,
-                onValueChange = onInputChange,
-                modifier = Modifier.weight(1f),
-                placeholder = { Text(stringResource(R.string.chat_input_placeholder)) },
-                maxLines = 4,
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                keyboardActions = KeyboardActions(onSend = { if (!generating) onSend() })
-            )
-            Spacer(Modifier.width(6.dp))
-            if (generating) {
-                IconButton(onClick = onStop) {
-                    Icon(Icons.Default.Stop, contentDescription = stringResource(R.string.cd_stop_generation), tint = MaterialTheme.colorScheme.error)
-                }
-            } else {
-                IconButton(onClick = onSend) {
-                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = stringResource(R.string.cd_send_message), tint = MaterialTheme.colorScheme.primary)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun StreamingAssistantBubble(
-    streamingFlow: StateFlow<String>,
-    expectOpenThink: Boolean,
-    thinkingActive: Boolean,
-    onTextGrew: suspend () -> Unit
-) {
-    val raw by streamingFlow.collectAsState()
-    var showThink by remember { mutableStateOf(false) }
-    val split = remember(raw, expectOpenThink) {
-        AkhmValidators.splitThinkingBlocks(raw, expectOpenThink)
-    }
-
-    LaunchedEffect(raw.length / 64) {
-        onTextGrew()
-    }
-
-    Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = Alignment.Start) {
-        Surface(
-            color = MaterialTheme.colorScheme.surfaceVariant,
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier.fillMaxWidth(0.92f)
-        ) {
-            Column(modifier = Modifier.padding(12.dp)) {
-                if (split.thinking.isNotBlank()) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.55f),
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.fillMaxWidth().clickable { showThink = !showThink }
-                    ) {
-                        Column(modifier = Modifier.padding(8.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    text = if (split.answer.isBlank()) "Thinking..." else "Thought process",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Icon(
-                                    imageVector = if (showThink) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                                    contentDescription = if (showThink) "Collapse thought process" else "Expand thought process",
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                            AnimatedVisibility(visible = showThink) {
-                                Text(
-                                    text = split.thinking,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(top = 6.dp)
-                                )
-                            }
-                        }
-                    }
-                    if (split.answer.isNotBlank()) Spacer(Modifier.height(8.dp))
-                }
-                val waitLabel = if (thinkingActive) "Thinking..." else "Generating..."
-                val display = split.answer.ifBlank { if (split.thinking.isBlank()) waitLabel else "" }
-                if (display.isNotBlank()) {
-                    Text(text = display, style = MaterialTheme.typography.bodyMedium)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun MessageBubble(
-    msg: ChatMessage,
-    onCopy: (String) -> Unit,
-    onShare: (String) -> Unit,
-    onEdit: (ChatMessage) -> Unit,
-    onRegenerate: (ChatMessage) -> Unit
-) {
-    val isUser = msg.role == "user"
-    var showThink by remember(msg.id) { mutableStateOf(false) }
-    val ctx = LocalContext.current
+    val hasAnyModel = state.models.any { it.type == "GGUF" || it.type == "DIFFUSION" }
 
     Column(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalAlignment = if (isUser) Alignment.End else Alignment.Start
+        modifier = Modifier
+            .fillMaxSize()
+            .background(KhanColors.BgOled)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .imePadding()
+            .semantics {
+                customActions = listOf(
+                    CustomAccessibilityAction("Open chat history") {
+                        onOpenChats()
+                        true
+                    }
+                )
+            }
+            .pointerInput(Unit) {
+                var startedInEdge = false
+                var dragSum = 0f
+                var triggered = false
+                detectHorizontalDragGestures(
+                    onDragStart = { offset ->
+                        startedInEdge = offset.x < edgeGuardPx
+                        dragSum = 0f
+                        triggered = false
+                    },
+                    onHorizontalDrag = { _, dragAmount ->
+                        if (!startedInEdge && !triggered) {
+                            dragSum += dragAmount
+                            if (dragSum > swipeTriggerPx) {
+                                triggered = true
+                                onOpenChats()
+                            }
+                        }
+                    }
+                )
+            }
     ) {
-        Surface(
-            color = if (isUser) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier.fillMaxWidth(0.92f)
-        ) {
-            Column(modifier = Modifier.padding(12.dp)) {
-                if (msg.imagePaths.isNotEmpty()) {
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(msg.imagePaths, key = { it }) { path ->
-                            val exists = remember(path) { File(path).exists() }
-                            if (!exists) {
-                                Surface(
-                                    color = MaterialTheme.colorScheme.errorContainer,
-                                    shape = RoundedCornerShape(10.dp),
-                                    modifier = Modifier.padding(vertical = 4.dp)
-                                ) {
-                                    Text(
-                                        text = "Image file deleted",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onErrorContainer,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                                    )
-                                }
-                            } else {
-                                val bmp by produceState<Bitmap?>(initialValue = ThumbnailCache.get("$path#480"), path) {
-                                    if (value == null) value = ThumbnailCache.load(path, 480)
-                                }
-                                if (bmp != null) {
-                                    Image(
-                                        bitmap = bmp!!.asImageBitmap(),
-                                        contentDescription = "Attached image",
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier
-                                            .size(160.dp)
-                                            .clip(RoundedCornerShape(12.dp))
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(8.dp))
-                }
-                if (msg.attachmentsSummary.isNotBlank() && msg.imagePaths.isEmpty()) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.55f),
-                        shape = RoundedCornerShape(8.dp)
-                    ) {
-                        Text(
-                            text = msg.attachmentsSummary,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
-                    }
-                    Spacer(Modifier.height(6.dp))
-                }
-                if (msg.thinking.isNotBlank()) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.55f),
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.fillMaxWidth().clickable { showThink = !showThink }
-                    ) {
-                        Column(modifier = Modifier.padding(8.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    text = if (msg.content.isBlank()) "Thought process (max tokens reached)" else "Thought process",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Icon(
-                                    imageVector = if (showThink) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                                    contentDescription = if (showThink) "Collapse thought process" else "Expand thought process",
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                            AnimatedVisibility(visible = showThink) {
-                                Text(
-                                    text = msg.thinking,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(top = 6.dp)
-                                )
-                            }
-                        }
-                    }
-                    if (msg.content.isNotBlank()) Spacer(Modifier.height(8.dp))
-                }
-                if (msg.content.isNotBlank()) {
-                    if (isUser) {
-                        Text(text = msg.content, style = MaterialTheme.typography.bodyMedium)
-                    } else {
-                        MarkdownMessageText(
-                            text = msg.content,
-                            onCopyCode = { code -> copyToClipboard(ctx, code) }
-                        )
-                    }
-                }
-                if (msg.tps > 0f) {
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        text = "${"%.1f".format(msg.tps)} tok/s",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.SemiBold
-                    )
+        // Optional transient notice banner (errors, ChatML fallback, RAM reduction, speed report copied)
+        if (state.statusNotice.isNotBlank()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(KhanColors.SurfaceElevated)
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = state.statusNotice,
+                    color = KhanColors.TextSecondary,
+                    fontSize = 13.sp,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(
+                    onClick = onDismissNotice,
+                    modifier = Modifier.size(48.dp).semantics { contentDescription = "Dismiss notice" }
+                ) {
+                    Icon(Icons.Outlined.Close, contentDescription = null, tint = KhanColors.TextSecondary, modifier = Modifier.size(18.dp))
                 }
             }
         }
-        // 48dp accessible touch targets
-        Row(horizontalArrangement = Arrangement.spacedBy(0.dp)) {
-            val copyText = msg.content.ifBlank { msg.thinking }
-            IconButton(onClick = { onCopy(copyText) }, modifier = Modifier.size(48.dp)) {
-                Icon(Icons.Default.ContentCopy, contentDescription = "Copy message", modifier = Modifier.size(18.dp))
-            }
-            IconButton(onClick = { onShare(copyText) }, modifier = Modifier.size(48.dp)) {
-                Icon(Icons.Default.Share, contentDescription = "Share message", modifier = Modifier.size(18.dp))
-            }
-            if (isUser) {
-                IconButton(onClick = { onEdit(msg) }, modifier = Modifier.size(48.dp)) {
-                    Icon(Icons.Default.Edit, contentDescription = "Edit and resend", modifier = Modifier.size(18.dp))
+
+        // Main chat area
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            if (!hasAnyModel && state.messages.isEmpty()) {
+                // No model: one line and Import
+                Column(
+                    modifier = Modifier.align(Alignment.Center).padding(horizontal = 28.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = "No local model imported.",
+                        color = KhanColors.TextSecondary,
+                        fontSize = 15.sp
+                    )
+                    Spacer(Modifier.height(14.dp))
+                    Button(
+                        onClick = onImportModel,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = KhanColors.Accent,
+                            contentColor = KhanColors.BgOled
+                        ),
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) {
+                        Text("Import", fontWeight = FontWeight.Medium)
+                    }
                 }
             } else {
-                IconButton(onClick = { onRegenerate(msg) }, modifier = Modifier.size(48.dp)) {
-                    Icon(Icons.Default.Refresh, contentDescription = "Regenerate reply", modifier = Modifier.size(18.dp))
+                val lastAssistantIndex = state.messages.indexOfLast { it.role == "assistant" }
+                LazyColumn(
+                    state = listState,
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    itemsIndexed(state.messages, key = { _, m -> m.id }) { idx, msg ->
+                        if (msg.role == "user") {
+                            UserBubble(
+                                message = msg,
+                                onLongPressImage = { imageActionTarget = it }
+                            )
+                        } else {
+                            AssistantReply(
+                                message = msg,
+                                isLatest = idx == lastAssistantIndex && !state.isGenerating,
+                                onLongPressSpeed = onCopySpeedReport,
+                                onLongPressImage = { imageActionTarget = it }
+                            )
+                        }
+                    }
+
+                    if (state.isGenerating) {
+                        item(key = "streaming") {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                if (state.sdProgressLabel.isNotBlank()) {
+                                    Text(
+                                        text = state.sdProgressLabel,
+                                        color = KhanColors.TextSecondary,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 12.5.sp
+                                    )
+                                } else {
+                                    // Plain text while streaming; formatted once at the end
+                                    Text(
+                                        text = state.streamingPlainText.ifBlank { "…" },
+                                        color = KhanColors.TextPrimary,
+                                        fontSize = 15.5.sp,
+                                        lineHeight = 23.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
+
+        // Pending attachment chips
+        if (state.pendingAttachments.isNotEmpty()) {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                itemsIndexed(state.pendingAttachments) { idx, att ->
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(KhanColors.SurfaceElevated)
+                            .padding(start = 12.dp, end = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(att.name, color = KhanColors.TextPrimary, fontSize = 12.sp)
+                        IconButton(
+                            onClick = { onRemoveAttachment(idx) },
+                            modifier = Modifier.size(40.dp).semantics { contentDescription = "Remove ${att.name}" }
+                        ) {
+                            Icon(Icons.Outlined.Close, contentDescription = null, tint = KhanColors.TextSecondary, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+            }
+        }
+
+        // Single bottom bar: [+] [input] [send/stop]
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(
+                onClick = onOpenActionSheet,
+                modifier = Modifier
+                    .size(48.dp)
+                    .semantics { contentDescription = "Open actions menu" }
+            ) {
+                Icon(Icons.Outlined.Add, contentDescription = null, tint = KhanColors.TextPrimary)
+            }
+
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(KhanColors.UserBubble)
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                if (inputText.isEmpty()) {
+                    Text(
+                        text = if (state.imageMode) "Describe an image…" else "Message",
+                        color = KhanColors.TextFaint,
+                        fontSize = 15.5.sp
+                    )
+                }
+                BasicTextField(
+                    value = inputText,
+                    onValueChange = { inputText = it },
+                    textStyle = TextStyle(
+                        color = KhanColors.TextPrimary,
+                        fontSize = 15.5.sp,
+                        lineHeight = 22.sp
+                    ),
+                    cursorBrush = SolidColor(KhanColors.Accent),
+                    maxLines = 5,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
+            Spacer(Modifier.width(6.dp))
+
+            val isBusy = state.isGenerating || state.isLoadingModel
+            IconButton(
+                onClick = {
+                    if (isBusy) {
+                        onStop()
+                    } else if (inputText.isNotBlank() || state.pendingAttachments.isNotEmpty()) {
+                        val toSend = inputText
+                        inputText = ""
+                        onSend(toSend)
+                    }
+                },
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .background(if (isBusy) KhanColors.Error else KhanColors.Accent)
+                    .semantics { contentDescription = if (isBusy) "Stop" else "Send" }
+            ) {
+                Icon(
+                    imageVector = if (isBusy) Icons.Outlined.Stop else Icons.Outlined.ArrowUpward,
+                    contentDescription = null,
+                    tint = KhanColors.BgOled
+                )
+            }
+        }
+    }
+
+    imageActionTarget?.let { path ->
+        AlertDialog(
+            onDismissRequest = { imageActionTarget = null },
+            containerColor = KhanColors.SurfaceSheet,
+            title = { Text("Image", color = KhanColors.TextPrimary) },
+            text = { Text("Save to gallery or share this image.", color = KhanColors.TextSecondary) },
+            confirmButton = {
+                TextButton(onClick = { onSaveImage(path); imageActionTarget = null }) {
+                    Text("Save", color = KhanColors.Accent)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { onShareImage(path); imageActionTarget = null }) {
+                    Text("Share", color = KhanColors.TextPrimary)
+                }
+            }
+        )
     }
 }
 
 @Composable
-private fun MarkdownMessageText(text: String, onCopyCode: (String) -> Unit) {
-    val codeBg = MaterialTheme.colorScheme.surface.copy(alpha = 0.65f)
-    val blocks = remember(text, codeBg) {
-        val parts = text.split("```")
-        buildList<MdBlock>(parts.size) {
-            parts.forEachIndexed { idx, segment ->
-                if (idx % 2 == 1) {
-                    val firstNewline = segment.indexOf('\n')
-                    val lang = if (firstNewline in 1..16) segment.substring(0, firstNewline).trim() else ""
-                    val code = if (firstNewline != -1) segment.substring(firstNewline + 1).trimEnd() else segment.trim()
-                    add(MdBlock.Code(lang.ifBlank { "code" }, code))
-                } else if (segment.isNotBlank()) {
-                    val annotated = buildAnnotatedString {
-                        val trimmed = segment.trim()
-                        var i = 0
-                        while (i < trimmed.length) {
-                            if (trimmed.startsWith("**", i)) {
-                                val end = trimmed.indexOf("**", i + 2)
-                                if (end != -1) {
-                                    withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
-                                        append(trimmed.substring(i + 2, end))
-                                    }
-                                    i = end + 2
-                                    continue
-                                }
-                            }
-                            if (trimmed[i] == '`') {
-                                val end = trimmed.indexOf('`', i + 1)
-                                if (end != -1) {
-                                    withStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = codeBg)) {
-                                        append(trimmed.substring(i + 1, end))
-                                    }
-                                    i = end + 1
-                                    continue
-                                }
-                            }
-                            append(trimmed[i])
-                            i++
-                        }
-                    }
-                    add(MdBlock.RichText(annotated))
-                }
+private fun UserBubble(
+    message: ChatMessage,
+    onLongPressImage: (String) -> Unit
+) {
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+        Column(
+            modifier = Modifier
+                .widthIn(max = 310.dp)
+                .clip(RoundedCornerShape(18.dp))
+                .background(KhanColors.UserBubble)
+                .padding(horizontal = 14.dp, vertical = 10.dp)
+        ) {
+            message.imagePaths.forEach { path ->
+                InlineChatImage(path = path, onLongPress = { onLongPressImage(path) })
+                Spacer(Modifier.height(6.dp))
             }
-        }
-    }
-
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        blocks.forEach { block ->
-            when (block) {
-                is MdBlock.Code -> {
-                    Surface(
-                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.padding(10.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = block.lang,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                                Text(
-                                    text = "Copy",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier
-                                        .semantics { contentDescription = "Copy code block" }
-                                        .clickable { onCopyCode(block.code) }
-                                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                                )
-                            }
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                text = block.code,
-                                fontFamily = FontFamily.Monospace,
-                                style = MaterialTheme.typography.bodySmall,
-                                modifier = Modifier.horizontalScroll(rememberScrollState())
-                            )
-                        }
-                    }
-                }
-                is MdBlock.RichText -> {
-                    Text(text = block.text, style = MaterialTheme.typography.bodyMedium)
-                }
+            if (message.content.isNotBlank()) {
+                Text(
+                    text = message.content,
+                    color = KhanColors.TextPrimary,
+                    fontSize = 15.5.sp,
+                    lineHeight = 22.sp
+                )
             }
         }
     }
 }
 
-private fun decodeThumbSafe(path: String, maxDim: Int): Bitmap? {
-    return try {
-        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(path, opts)
-        if (opts.outWidth <= 0 || opts.outHeight <= 0) return null
-        val sample = AkhmValidators.computeInSampleSize(opts.outWidth, opts.outHeight, maxDim)
-        BitmapFactory.decodeFile(
-            path,
-            BitmapFactory.Options().apply {
-                inSampleSize = sample
-                inPreferredConfig = Bitmap.Config.RGB_565
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun AssistantReply(
+    message: ChatMessage,
+    isLatest: Boolean,
+    onLongPressSpeed: () -> Unit,
+    onLongPressImage: (String) -> Unit
+) {
+    var showThinking by remember(message.id) { mutableStateOf(false) }
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        if (message.thinking.isNotBlank()) {
+            Text(
+                text = if (showThinking) "Hide thinking" else "Show thinking",
+                color = KhanColors.TextFaint,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 12.sp,
+                modifier = Modifier
+                    .combinedClickable(onClick = { showThinking = !showThinking })
+                    .padding(vertical = 4.dp)
+            )
+            if (showThinking) {
+                Text(
+                    text = message.thinking,
+                    color = KhanColors.TextSecondary,
+                    fontSize = 13.5.sp,
+                    lineHeight = 20.sp,
+                    modifier = Modifier.padding(bottom = 8.dp)
+                )
             }
+        }
+
+        message.imagePaths.forEach { path ->
+            InlineChatImage(path = path, onLongPress = { onLongPressImage(path) })
+            Spacer(Modifier.height(8.dp))
+        }
+
+        if (message.content.isNotBlank()) {
+            val formatted = remember(message.content) { formatSimpleMarkdown(message.content) }
+            Text(
+                text = formatted,
+                color = KhanColors.TextPrimary,
+                fontSize = 15.5.sp,
+                lineHeight = 23.sp
+            )
+        }
+
+        // Faint monospace "model · tok/s" under latest reply; long-press copies speed report
+        if (isLatest && (message.modelLabel.isNotBlank() || message.tps > 0f)) {
+            val footer = if (message.modelLabel.contains("s/step")) {
+                message.modelLabel
+            } else if (message.tps > 0f) {
+                "${message.modelLabel.ifBlank { "local" }} · ${"%.1f".format(message.tps)} tok/s"
+            } else {
+                message.modelLabel
+            }
+            Text(
+                text = footer,
+                color = KhanColors.TextFaint,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.5.sp,
+                modifier = Modifier
+                    .padding(top = 6.dp)
+                    .heightIn(min = 28.dp)
+                    .semantics {
+                        contentDescription = "$footer. Long press to copy speed report."
+                        customActions = listOf(
+                            CustomAccessibilityAction("Copy speed report") {
+                                onLongPressSpeed()
+                                true
+                            }
+                        )
+                    }
+                    .combinedClickable(
+                        onClick = {},
+                        onLongClick = onLongPressSpeed
+                    )
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun InlineChatImage(
+    path: String,
+    onLongPress: () -> Unit
+) {
+    val bmp = remember(path) {
+        val f = File(path)
+        if (!f.exists()) null else runCatching { BitmapFactory.decodeFile(path)?.asImageBitmap() }.getOrNull()
+    }
+    if (bmp != null) {
+        Image(
+            bitmap = bmp,
+            contentDescription = "Inline image. Long press to save or share.",
+            contentScale = ContentScale.FillWidth,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 360.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .semantics {
+                    customActions = listOf(
+                        CustomAccessibilityAction("Save or share image") {
+                            onLongPress()
+                            true
+                        }
+                    )
+                }
+                .combinedClickable(onClick = {}, onLongClick = onLongPress)
         )
-    } catch (oom: OutOfMemoryError) {
-        AkhmLogger.logError("THUMB", "OOM decoding thumbnail $path", oom)
-        null
-    } catch (t: Throwable) {
-        AkhmLogger.logError("THUMB", "Failed decoding thumbnail $path", t)
-        null
     }
 }
 
-fun copyToClipboard(ctx: Context, text: String) {
-    val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-    cm.setPrimaryClip(ClipData.newPlainText("KHAN-AI", text))
+/**
+ * Lightweight, zero-dependency Markdown formatter applied ONCE after streaming completes.
+ * Handles fenced code blocks, inline `code`, **bold**, and *italic*.
+ */
+private fun formatSimpleMarkdown(raw: String): AnnotatedString = buildAnnotatedString {
+    val lines = raw.split('\n')
+    var inCode = false
+    lines.forEachIndexed { idx, line ->
+        if (line.trimStart().startsWith("```")) {
+            inCode = !inCode
+            if (idx < lines.lastIndex) append('\n')
+            return@forEachIndexed
+        }
+        if (inCode) {
+            withStyle(SpanStyle(fontFamily = FontFamily.Monospace, color = KhanColors.Accent)) {
+                append(line)
+            }
+        } else {
+            appendInlineMarkdown(line)
+        }
+        if (idx < lines.lastIndex) append('\n')
+    }
 }
 
-fun shareText(ctx: Context, text: String) {
-    val intent = Intent(Intent.ACTION_SEND).apply {
-        type = "text/plain"
-        putExtra(Intent.EXTRA_TEXT, text)
+private fun AnnotatedString.Builder.appendInlineMarkdown(line: String) {
+    var i = 0
+    while (i < line.length) {
+        if (line.startsWith("**", i)) {
+            val end = line.indexOf("**", i + 2)
+            if (end > i + 2) {
+                withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) {
+                    append(line.substring(i + 2, end))
+                }
+                i = end + 2
+                continue
+            }
+        }
+        if (line[i] == '`') {
+            val end = line.indexOf('`', i + 1)
+            if (end > i + 1) {
+                withStyle(SpanStyle(fontFamily = FontFamily.Monospace, color = KhanColors.Accent)) {
+                    append(line.substring(i + 1, end))
+                }
+                i = end + 1
+                continue
+            }
+        }
+        if (line[i] == '*' && (i + 1 < line.length && line[i + 1] != '*')) {
+            val end = line.indexOf('*', i + 1)
+            if (end > i + 1) {
+                withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
+                    append(line.substring(i + 1, end))
+                }
+                i = end + 1
+                continue
+            }
+        }
+        append(line[i])
+        i++
     }
-    ctx.startActivity(Intent.createChooser(intent, "Share from KHAN-AI"))
 }

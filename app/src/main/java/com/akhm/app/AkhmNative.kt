@@ -21,18 +21,33 @@ object AkhmNative {
         nThreads: Int,
         nThreadsBatch: Int,
         useMmap: Boolean,
-        kvQ8: Boolean,
-        visionMaxTokens: Int,
-        expPoll: Int,
-        expUbatch: Int
+        nBatch: Int,
+        nUbatch: Int,
+        pollLevel: Int,
+        pinGenCluster: Boolean,
+        pinBatchCluster: Boolean,
+        batchAllowLittle: Boolean,
+        visionMaxTokens: Int
     ): Boolean
 
     external fun nativeLlmUnload()
     external fun nativeLlmTrimCache()
     external fun nativeLlmStop(genId: Long)
-    external fun nativeLlmHasVision(): Boolean
-    external fun nativeLlmSupportsThinking(): Boolean
-    external fun nativeLlmThinkingStyleUtf8(): ByteArray
+    external fun nativeLlmCancelLoad()
+
+    external fun nativeLlmUpdateTuning(
+        nThreads: Int,
+        nThreadsBatch: Int,
+        pollLevel: Int,
+        pinGenCluster: Boolean,
+        pinBatchCluster: Boolean,
+        batchAllowLittle: Boolean
+    ): Boolean
+
+    external fun nativeLlmPredecodeSystemUtf8(promptUtf8: ByteArray): Boolean
+    external fun nativeLlmSaveChatState(filePath: String, modelFingerprint: String): Boolean
+    external fun nativeLlmLoadChatState(filePath: String, modelFingerprint: String): Boolean
+    external fun nativeLlmModelInfoJsonUtf8(): ByteArray
     external fun nativeLlmLastPromptOpenedThink(): Boolean
     external fun nativeLlmLastMetrics(): FloatArray
     external fun nativeLlmLastErrorUtf8(): ByteArray
@@ -59,6 +74,8 @@ object AkhmNative {
         topP: Float,
         topK: Int,
         repeatPenalty: Float,
+        enableSpecNgram: Boolean,
+        systemKeepTokens: Int,
         callback: TokenCallback
     ): Float
 }

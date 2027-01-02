@@ -1,882 +1,1172 @@
 package com.akhm.app.inference
 
-import android.app.ActivityManager
-import android.content.ComponentCallbacks2
 import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.Matrix
-import android.media.ExifInterface
 import android.net.Uri
-import android.os.Build
-import android.os.PowerManager
-import android.os.Process
+import android.os.StatFs
 import android.provider.OpenableColumns
-import com.akhm.app.AkhmNative
-import com.akhm.app.TokenCallback
+import com.akhm.app.data.DetectedFileType
+import com.akhm.app.data.ModelInspector
+import com.akhm.app.data.PdfProcessor
 import com.akhm.app.data.db.AkhmDb
-import com.akhm.app.data.models.AdaptiveBudget
 import com.akhm.app.data.models.ChatAttachment
 import com.akhm.app.data.models.ChatMessage
-import com.akhm.app.data.models.DeviceHealth
+import com.akhm.app.data.models.DiffusionMode
+import com.akhm.app.data.models.DiffusionProfile
 import com.akhm.app.data.models.InferenceMetrics
 import com.akhm.app.data.models.InferenceSettings
+import com.akhm.app.data.models.LlmTuningConfig
 import com.akhm.app.data.models.LocalModel
-import com.akhm.app.data.models.ThinkingCapability
+import com.akhm.app.data.models.ModelRuntimeInfo
+import com.akhm.app.data.models.RamFitLabel
+import com.akhm.app.data.models.SdTuningConfig
+import com.akhm.app.data.models.SpeedReport
+import com.akhm.app.engine.AdpfHelper
+import com.akhm.app.engine.EngineClient
+import com.akhm.app.engine.IEngineCallback
+import com.akhm.app.engine.KvStateStore
+import com.akhm.app.engine.RamGuard
+import com.akhm.app.engine.SdTuner
+import com.akhm.app.engine.SpeedTuner
+import com.akhm.app.engine.ThermalGovernor
 import com.akhm.app.util.AkhmLogger
 import com.akhm.app.util.AkhmValidators
-import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
-import com.tom_roush.pdfbox.pdmodel.PDDocument
-import com.tom_roush.pdfbox.text.PDFTextStripper
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.asCoroutineDispatcher
-import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.BufferedReader
-import java.io.ByteArrayOutputStream
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
-import java.io.InputStream
-import java.io.InputStreamReader
-import java.nio.ByteBuffer
-import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.ZipInputStream
-import kotlin.coroutines.coroutineContext
 
-private data class CachedRgbImage(
-    val buffer: ByteBuffer,
-    val width: Int,
-    val height: Int
-)
-
-data class LoadedModelConfig(
-    val modelPath: String,
-    val mmprojPath: String,
-    val nCtx: Int,
-    val kvQ8: Boolean,
-    val useMmap: Boolean,
-    val visionMaxTokens: Int,
-    val genThreads: Int,
-    val batchThreads: Int,
-    val expPoll: Int,
-    val expUbatch: Int
-)
-
+/**
+ * Orchestrates all local model management, isolated :engine IPC, single-model-in-RAM swapping,
+ * KV state persistence, idle one-setting-at-a-time speed tuning, thermal scaling, and PDF/vision intake.
+ *
+ * Strictly zero default/bundled/recommended models, zero model names, zero network access.
+ */
 class AkhmCore(private val context: Context) {
-    val db = AkhmDb(context)
-    private val prefs = context.getSharedPreferences("akhm_prefs_v2", Context.MODE_PRIVATE)
-    private val nativeDispatcher = Executors.newSingleThreadExecutor { r ->
-        Thread({
-            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
-            r.run()
-        }, "akhm-native")
-    }.asCoroutineDispatcher()
+    private val appContext = context.applicationContext
+    val db = AkhmDb(appContext)
+    val kvStore = KvStateStore(File(appContext.filesDir, "kv_cache"))
+    private val prefs = appContext.getSharedPreferences("akhm_prefs", Context.MODE_PRIVATE)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private val genCounter = AtomicLong(0L)
-    @Volatile var activeLlmPath: String? = null
-        private set
-    @Volatile var activeHasVision: Boolean = false
-        private set
-    @Volatile var activeSupportsThinking: Boolean = false
-        private set
-    @Volatile var activeThinkingCapability: ThinkingCapability = ThinkingCapability.UNSUPPORTED
-        private set
-    @Volatile var activeThinkingStyle: String = "NONE"
-        private set
-    @Volatile var lastTemplateOpenedThink: Boolean = false
-        private set
-    @Volatile var lastMetrics: InferenceMetrics? = null
-        private set
-    @Volatile var lastGovernorNotice: String = ""
-        private set
-    @Volatile var lastVisionWarning: String = ""
-        private set
-    @Volatile var loadedConfig: LoadedModelConfig? = null
-        private set
-    @Volatile private var pdfBoxInitialized: Boolean = false
+    private val genIdCounter = AtomicLong(1L)
+    @Volatile private var activeGenId = 0L
+    @Volatile private var isGenerating = false
+    @Volatile private var isSdGenerating = false
+    private val idleTuneCancelled = AtomicBoolean(false)
+    private var idleTuneJob: Job? = null
 
-    @Volatile private var lastHeadroomMs: Long = 0L
-    @Volatile private var cachedHeadroom: Float = Float.NaN
+    @Volatile var loadedLlm: LocalModel? = null
+        private set
+    @Volatile var loadedLlmInfo: ModelRuntimeInfo = ModelRuntimeInfo()
+        private set
+    @Volatile var loadedSd: LocalModel? = null
+        private set
+    @Volatile var lastLlmTuning: LlmTuningConfig = SpeedTuner.safeStartingConfig("")
+        private set
+    @Volatile var lastSdTuning: SdTuningConfig = SdTuner.safeStartingConfig("")
+        private set
+    @Volatile var lastSpeedReport: SpeedReport? = null
+        private set
+    @Volatile var activeConversationId: Long = -1L
 
-    private val rgbCacheLock = Any()
-    private val rgbCache = object : LinkedHashMap<String, CachedRgbImage>(6, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedRgbImage>?): Boolean = size > 4
+    private val adpfHelper = AdpfHelper(appContext)
+    private val cpuTopo = SpeedTuner.detectTopology()
+
+    @Volatile var onEngineNotice: ((String) -> Unit)? = null
+    @Volatile var onEngineCrash: ((String) -> Unit)? = null
+
+    val engineClient = EngineClient(appContext) { culpritFingerprint ->
+        loadedLlm = null
+        loadedLlmInfo = ModelRuntimeInfo()
+        loadedSd = null
+        isGenerating = false
+        isSdGenerating = false
+        val msg = if (!culpritFingerprint.isNullOrBlank()) {
+            "The model stopped the engine while loading (likely out of memory or unsupported format). Auto-reload paused for this model."
+        } else {
+            "The engine restarted after an unexpected stop. Your chat is safe."
+        }
+        AkhmLogger.logError("ENGINE", msg)
+        onEngineCrash?.invoke(msg)
     }
 
-    private val cachedTotalCores: Int = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
-    private val cachedBigCores: Int by lazy {
-        val freqs = (0 until cachedTotalCores).map { idx ->
-            runCatching {
-                File("/sys/devices/system/cpu/cpu$idx/cpufreq/cpuinfo_max_freq").readText().trim().toLong()
-            }.getOrDefault(0L)
+    private val thermalGovernor = ThermalGovernor(appContext) { scale, label ->
+        val llm = loadedLlm ?: return@ThermalGovernor
+        if (isGenerating || isSdGenerating) return@ThermalGovernor
+        scope.launch {
+            val base = loadLlmTuning(llm.fingerprint)
+            val effGen = ThermalGovernor.applyScale(base.genThreads, scale)
+            val effBatch = ThermalGovernor.applyScale(base.batchThreads, scale)
+            engineClient.withService { svc ->
+                svc.llmUpdateTuning(
+                    effGen, effBatch, base.pollLevel,
+                    base.pinGenCluster, base.pinBatchCluster, base.batchAllowLittle
+                )
+            }
+            if (scale < 1.0f) {
+                AkhmLogger.logInfo("THERMAL", "Thermal $label: threads scaled to $effGen/$effBatch")
+            }
         }
-        AkhmValidators.selectBigCoreCount(freqs)
     }
 
     init {
-        AkhmLogger.init(context)
+        thermalGovernor.start()
     }
 
-    private fun ensurePdfBoxInit() {
-        if (!pdfBoxInitialized) {
-            synchronized(this) {
-                if (!pdfBoxInitialized) {
-                    runCatching { PDFBoxResourceLoader.init(context.applicationContext) }
-                        .onFailure { AkhmLogger.logError("PDFBOX", "PDFBoxResourceLoader init failed", it) }
-                    pdfBoxInitialized = true
-                }
-            }
-        }
+    fun shutdown() {
+        cancelIdleTuning()
+        thermalGovernor.stop()
+        adpfHelper.stopSession()
+        engineClient.unbind()
     }
 
-    fun nextGenId(): Long = genCounter.incrementAndGet()
+    // ---- Preferences ----
 
-    fun isOnboardingDone(): Boolean = prefs.getBoolean("onboarding_done", false)
-
-    fun markOnboardingDone() {
-        prefs.edit().putBoolean("onboarding_done", true).apply()
-    }
-
-    fun isModelCrashMarked(modelPath: String): Boolean {
-        val failed = prefs.getStringSet("crash_marked_models", emptySet()).orEmpty()
-        return modelPath in failed
-    }
-
-    fun clearModelCrashMark(modelPath: String) {
-        val cur = prefs.getStringSet("crash_marked_models", emptySet()).orEmpty().toMutableSet()
-        if (cur.remove(modelPath)) {
-            prefs.edit().putStringSet("crash_marked_models", cur).apply()
-        }
-    }
-
-    private fun setLoadingSentinel(modelPath: String?) {
-        val ed = prefs.edit()
-        if (modelPath == null) {
-            ed.remove("loading_sentinel_path")
-        } else {
-            ed.putString("loading_sentinel_path", modelPath)
-        }
-        ed.commit()
-    }
-
-    fun checkAndRecordPreviousLoadCrash(): String? {
-        val crashedPath = prefs.getString("loading_sentinel_path", null)
-        if (!crashedPath.isNullOrBlank()) {
-            val cur = prefs.getStringSet("crash_marked_models", emptySet()).orEmpty().toMutableSet()
-            cur.add(crashedPath)
-            prefs.edit()
-                .remove("loading_sentinel_path")
-                .putStringSet("crash_marked_models", cur)
-                .apply()
-            AkhmLogger.logError("CRASH_GUARD", "Previous native load crashed for model: ${File(crashedPath).name}")
-            return crashedPath
-        }
-        return null
-    }
-
-    fun loadSettings(): InferenceSettings {
-        return InferenceSettings(
-            temp = prefs.getFloat("temp", 0.6f),
-            topP = prefs.getFloat("top_p", 0.90f),
-            topK = prefs.getInt("top_k", 40),
-            repeatPenalty = prefs.getFloat("repeat_penalty_v33", 1.0f),
-            nCtx = prefs.getInt("n_ctx", 4096),
-            maxTokens = prefs.getInt("max_tokens", 1024),
-            kvQ8 = prefs.getBoolean("kv_q8_v31", false),
-            useMmap = prefs.getBoolean("use_mmap", true),
-            enableThinking = prefs.getBoolean("enable_thinking", false),
-            visionMaxTokens = prefs.getInt("vision_max_tokens", 256),
-            systemPrompt = (prefs.getString("system_prompt", "") ?: "").let { saved ->
-                if (saved == "You are AKHM, a fast, accurate offline AI assistant. Be concise and direct.") {
-                    prefs.edit().putString("system_prompt", "").apply()
-                    ""
-                } else saved
-            },
-            reasoningBudget = prefs.getInt("reasoning_budget", 0),
-            expGenThreads = prefs.getInt("exp_gen_threads", 0),
-            expBatchThreads = prefs.getInt("exp_batch_threads", 0),
-            expPoll = prefs.getInt("exp_poll", 50),
-            expUbatch = prefs.getInt("exp_ubatch", 0)
-        )
-    }
+    fun loadSettings(): InferenceSettings = InferenceSettings(
+        systemPrompt = prefs.getString("system_prompt", "") ?: "",
+        enableThinking = prefs.getBoolean("enable_thinking", false)
+    )
 
     fun saveSettings(s: InferenceSettings) {
         prefs.edit()
-            .putFloat("temp", s.temp)
-            .putFloat("top_p", s.topP)
-            .putInt("top_k", s.topK)
-            .putFloat("repeat_penalty_v33", s.repeatPenalty)
-            .putInt("n_ctx", s.nCtx)
-            .putInt("max_tokens", s.maxTokens)
-            .putBoolean("kv_q8_v31", s.kvQ8)
-            .putBoolean("use_mmap", s.useMmap)
-            .putBoolean("enable_thinking", s.enableThinking)
-            .putInt("vision_max_tokens", s.visionMaxTokens)
             .putString("system_prompt", s.systemPrompt)
-            .putInt("reasoning_budget", s.reasoningBudget)
-            .putInt("exp_gen_threads", s.expGenThreads)
-            .putInt("exp_batch_threads", s.expBatchThreads)
-            .putInt("exp_poll", s.expPoll)
-            .putInt("exp_ubatch", s.expUbatch)
+            .putBoolean("enable_thinking", s.enableThinking)
             .apply()
     }
 
-    fun needsReloadForSettings(s: InferenceSettings): Boolean {
-        val cfg = loadedConfig ?: return false
-        return cfg.nCtx != s.nCtx ||
-            cfg.kvQ8 != s.kvQ8 ||
-            cfg.useMmap != s.useMmap ||
-            cfg.visionMaxTokens != s.visionMaxTokens ||
-            cfg.expPoll != s.expPoll ||
-            cfg.expUbatch != s.expUbatch ||
-            (s.expGenThreads > 0 && cfg.genThreads != s.expGenThreads) ||
-            (s.expBatchThreads > 0 && cfg.batchThreads != s.expBatchThreads)
+    fun getLastPickedLlmPath(): String = prefs.getString("last_llm_path", "") ?: ""
+    fun setLastPickedLlmPath(path: String) {
+        prefs.edit().putString("last_llm_path", path).apply()
     }
 
-    fun lastNativeError(): String {
-        return if (AkhmNative.llmAvailable) {
-            runCatching { AkhmNative.nativeLlmLastErrorUtf8().toString(Charsets.UTF_8) }.getOrDefault("")
-        } else ""
+    fun getLastPickedSdPath(): String = prefs.getString("last_sd_path", "") ?: ""
+    fun setLastPickedSdPath(path: String) {
+        prefs.edit().putString("last_sd_path", path).apply()
     }
 
-    /**
-     * D2: Strict mmproj resolution.
-     * Only pairs when:
-     * 1) Explicitly paired by the user (model.mmprojPath exists), OR
-     * 2) Both GGUF and MMPROJ were downloaded from the exact same Hugging Face repository (non-blank repoId match).
-     * Never blindly picks "the first one" or pairs a single projector with unrelated models.
-     */
-    fun resolveMmprojPath(model: LocalModel, allModels: List<LocalModel>): String {
-        if (model.mmprojPath == "NONE") return ""
-        if (model.mmprojPath.isNotBlank() && File(model.mmprojPath).exists()) return model.mmprojPath
-        if (model.repoId.isNotBlank()) {
-            val sameRepo = allModels.firstOrNull { m ->
-                m.type == "MMPROJ" && m.repoId == model.repoId && File(m.path).exists()
-            }
-            if (sameRepo != null) return sameRepo.path
+    fun loadLlmTuning(fingerprint: String): LlmTuningConfig {
+        val def = SpeedTuner.safeStartingConfig(fingerprint, cpuTopo)
+        if (fingerprint.isBlank()) return def
+        val raw = db.loadTuningJson(fingerprint)
+        return LlmTuningConfig.fromJson(raw, def.genThreads, def.batchThreads).copy(fingerprint = fingerprint)
+    }
+
+    fun saveLlmTuning(cfg: LlmTuningConfig) {
+        if (cfg.fingerprint.isBlank()) return
+        db.saveTuningJson(cfg.fingerprint, "LLM", cfg.toJson())
+        lastLlmTuning = cfg
+    }
+
+    fun loadSdTuning(fingerprint: String): SdTuningConfig {
+        val def = SdTuner.safeStartingConfig(fingerprint, cpuTopo)
+        if (fingerprint.isBlank()) return def
+        val raw = db.loadTuningJson(fingerprint)
+        return SdTuningConfig.fromJson(raw, def.threads).copy(fingerprint = fingerprint)
+    }
+
+    fun saveSdTuning(cfg: SdTuningConfig) {
+        if (cfg.fingerprint.isBlank()) return
+        db.saveTuningJson(cfg.fingerprint, "SD", cfg.toJson())
+        lastSdTuning = cfg
+    }
+
+    // ---- Import (Single Import button, auto-detect from file contents) ----
+
+    sealed class ImportOutcome {
+        data class Imported(val model: LocalModel, val needsDiffusionModeChoice: Boolean = false) : ImportOutcome()
+        data class Error(val message: String) : ImportOutcome()
+    }
+
+    suspend fun importModelFromUri(uri: Uri): ImportOutcome = withContext(Dispatchers.IO) {
+        val displayName = resolveDisplayName(uri) ?: "imported_model.bin"
+        val fileSize = resolveFileSize(uri)
+        val modelsDir = File(appContext.filesDir, "models").apply { mkdirs() }
+
+        // Check free space before copying
+        val freeBytes = availableBytes(modelsDir)
+        val requiredBytes = if (fileSize > 0L) fileSize + (128L * 1024L * 1024L) else 256L * 1024L * 1024L
+        if (freeBytes < requiredBytes) {
+            return@withContext ImportOutcome.Error(
+                "Not enough storage space to import this file (${freeBytes / (1024 * 1024)} MB free)."
+            )
         }
-        return ""
-    }
 
-    fun inspectDeviceHealth(): DeviceHealth {
-        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-        val mi = ActivityManager.MemoryInfo()
-        am.getMemoryInfo(mi)
-        val availMb = mi.availMem / (1024 * 1024)
-        val thresholdMb = mi.threshold / (1024 * 1024)
-        val totalMb = mi.totalMem / (1024 * 1024)
-
-        val power = context.getSystemService(Context.POWER_SERVICE) as PowerManager
-        val thermal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) power.currentThermalStatus else 0
-        val nowMs = System.currentTimeMillis()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && (nowMs - lastHeadroomMs) >= 12_000L) {
-            lastHeadroomMs = nowMs
-            val hr = runCatching { power.getThermalHeadroom(10) }.getOrDefault(Float.NaN)
-            if (!hr.isNaN() && hr > 0f) {
-                cachedHeadroom = hr
-            }
-        }
-        val effectiveThermal = AkhmValidators.effectiveThermalLevel(thermal, cachedHeadroom)
-        val thermalLabel = when (effectiveThermal) {
-            0 -> "Normal (Max Speed)"
-            1 -> "Light (Max Speed)"
-            2 -> "Moderate (Adaptive)"
-            3 -> "Severe (Cooling)"
-            else -> "Critical (Safe Mode)"
-        }
-        val soc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL else Build.HARDWARE
-        return DeviceHealth(
-            socLabel = soc.ifBlank { Build.BOARD },
-            bigCoreCount = cachedBigCores,
-            totalCores = cachedTotalCores,
-            availRamMb = availMb,
-            lowMemThresholdMb = thresholdMb,
-            totalRamMb = totalMb,
-            thermalStatus = effectiveThermal,
-            thermalHeadroom = cachedHeadroom,
-            thermalLabel = thermalLabel,
-            thermalThrottled = effectiveThermal >= 2
-        )
-    }
-
-    fun queryDisplayName(uri: Uri): String {
-        return runCatching {
-            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                if (c.moveToFirst()) c.getString(0) else null
-            }
-        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "imported_${System.currentTimeMillis()}"
-    }
-
-    /**
-     * D4: Runs on Dispatchers.IO (never nativeDispatcher) with progress callback and cooperative cancellation.
-     * Prevents overwriting an actively loaded model file.
-     */
-    suspend fun importModelAtomic(
-        uri: Uri,
-        expectedType: String,
-        onProgress: (bytesCopied: Long, totalBytes: Long) -> Unit = { _, _ -> }
-    ): Result<LocalModel> = withContext(Dispatchers.IO) {
-        val rawName = queryDisplayName(uri)
-        val safeName = rawName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-        val modelsDir = File(context.filesDir, "models").apply { mkdirs() }
-        val dest = File(modelsDir, safeName)
-        val tmp = File(modelsDir, "$safeName.${System.currentTimeMillis()}.tmp")
+        val safeName = displayName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "model.bin" }
+        val tempFile = File(modelsDir, "importing_${System.currentTimeMillis()}_$safeName")
 
         try {
-            if (activeLlmPath != null && File(activeLlmPath!!).canonicalPath == dest.canonicalPath) {
-                error("Cannot overwrite the currently loaded model. Unload or switch models first.")
-            }
-
-            val fileSize: Long = runCatching {
-                context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
-                    if (c.moveToFirst()) c.getLong(0) else -1L
-                }
-            }.getOrNull() ?: -1L
-
-            if (fileSize > 0L && modelsDir.usableSpace < fileSize + (256L * 1024 * 1024)) {
-                error("Insufficient free storage (${modelsDir.usableSpace / (1024 * 1024)} MB free; need ${(fileSize / (1024 * 1024)) + 256} MB).")
-            }
-
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                val header = ByteArray(4)
-                val readHead = input.read(header)
-                if (readHead < 4 || !AkhmValidators.validateGgufMagic(header)) {
-                    error("Invalid GGUF file: missing 'GGUF' magic header.")
-                }
-                var copied = readHead.toLong()
-                onProgress(copied, fileSize)
-                FileOutputStream(tmp).use { out ->
-                    out.write(header, 0, readHead)
-                    val buf = ByteArray(2 * 1024 * 1024)
-                    var n: Int
-                    while (input.read(buf).also { n = it } != -1) {
-                        coroutineContext.ensureActive()
-                        out.write(buf, 0, n)
-                        copied += n
-                        onProgress(copied, fileSize)
+            appContext.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(tempFile).use { output ->
+                    val buf = ByteArray(128 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        output.write(buf, 0, n)
                     }
-                    out.flush()
                 }
-            } ?: error("Unable to open selected file stream.")
+            } ?: return@withContext ImportOutcome.Error("Could not read the selected file.")
 
-            if (dest.exists()) dest.delete()
-            if (!tmp.renameTo(dest)) {
-                tmp.delete()
-                error("Atomic rename failed while saving $safeName.")
-            }
-
-            val model = LocalModel(name = rawName, path = dest.absolutePath, type = expectedType, sizeBytes = dest.length())
-            db.upsertModel(model)
-            AkhmLogger.logInfo("IMPORT", "Imported $expectedType: $rawName (${dest.length() / (1024 * 1024)} MB)")
-            Result.success(model)
-        } catch (ce: CancellationException) {
-            tmp.delete()
-            AkhmLogger.logInfo("IMPORT", "Import cancelled: $rawName")
-            throw ce
-        } catch (t: Throwable) {
-            tmp.delete()
-            AkhmLogger.logError("IMPORT", "Model import failed ($expectedType)", t)
-            Result.failure(t)
-        }
-    }
-
-    private fun packBitmapToDirectRgb(bmp: Bitmap): CachedRgbImage {
-        val w = bmp.width
-        val h = bmp.height
-        val pixels = IntArray(w * h)
-        bmp.getPixels(pixels, 0, w, 0, 0, w, h)
-        val buf = ByteBuffer.allocateDirect(w * h * 3)
-        for (px in pixels) {
-            buf.put(((px shr 16) and 0xFF).toByte())
-            buf.put(((px shr 8) and 0xFF).toByte())
-            buf.put((px and 0xFF).toByte())
-        }
-        buf.rewind()
-        return CachedRgbImage(buf, w, h)
-    }
-
-    private fun readExifRotationDegrees(uri: Uri): Int {
-        return runCatching {
-            context.contentResolver.openInputStream(uri)?.use { inp ->
-                when (ExifInterface(inp).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
-                    ExifInterface.ORIENTATION_ROTATE_90 -> 90
-                    ExifInterface.ORIENTATION_ROTATE_180 -> 180
-                    ExifInterface.ORIENTATION_ROTATE_270 -> 270
-                    else -> 0
+            val inspected = ModelInspector.inspectFile(tempFile)
+            return@withContext when (inspected.type) {
+                DetectedFileType.LLM_GGUF -> {
+                    val dest = uniqueFile(modelsDir, safeName)
+                    tempFile.renameTo(dest)
+                    val model = LocalModel(
+                        name = cleanModelDisplayName(displayName),
+                        path = dest.absolutePath,
+                        type = "GGUF",
+                        sizeBytes = dest.length(),
+                        fingerprint = ModelInspector.computeFingerprint(dest),
+                        architecture = inspected.architecture,
+                        contextLimit = inspected.contextLimit
+                    )
+                    val id = db.upsertModel(model)
+                    ImportOutcome.Imported(model.copy(id = id))
                 }
-            } ?: 0
-        }.getOrDefault(0)
-    }
 
-    private fun applyRotation(bmp: Bitmap, degrees: Int): Bitmap {
-        if (degrees == 0) return bmp
-        val m = Matrix().apply { postRotate(degrees.toFloat()) }
-        return Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true).also {
-            if (it !== bmp) bmp.recycle()
-        }
-    }
+                DetectedFileType.MMPROJ_GGUF -> {
+                    val dest = uniqueFile(modelsDir, safeName)
+                    tempFile.renameTo(dest)
+                    val model = LocalModel(
+                        name = cleanModelDisplayName(displayName),
+                        path = dest.absolutePath,
+                        type = "MMPROJ",
+                        sizeBytes = dest.length(),
+                        fingerprint = ModelInspector.computeFingerprint(dest),
+                        architecture = inspected.architecture
+                    )
+                    val id = db.upsertModel(model)
+                    ImportOutcome.Imported(model.copy(id = id))
+                }
 
-    private fun loadOrDecodeCachedRgb(path: String): CachedRgbImage? {
-        synchronized(rgbCacheLock) {
-            rgbCache[path]?.let { return it }
-        }
-        val f = File(path)
-        if (!f.exists()) return null
-        return runCatching {
-            val bmp = BitmapFactory.decodeFile(path, BitmapFactory.Options().apply {
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-            }) ?: return null
-            try {
-                val packed = packBitmapToDirectRgb(bmp)
-                synchronized(rgbCacheLock) { rgbCache[path] = packed }
-                packed
-            } finally {
-                bmp.recycle()
+                DetectedFileType.DIFFUSION_GGUF,
+                DetectedFileType.DIFFUSION_SAFETENSORS -> {
+                    val dest = uniqueFile(modelsDir, safeName)
+                    tempFile.renameTo(dest)
+                    val profile = DiffusionProfile(architecture = inspected.architecture)
+                    val model = LocalModel(
+                        name = cleanModelDisplayName(displayName),
+                        path = dest.absolutePath,
+                        type = "DIFFUSION",
+                        sizeBytes = dest.length(),
+                        fingerprint = ModelInspector.computeFingerprint(dest),
+                        architecture = inspected.architecture,
+                        diffusionProfileJson = profile.toJson()
+                    )
+                    val id = db.upsertModel(model)
+                    ImportOutcome.Imported(model.copy(id = id), needsDiffusionModeChoice = true)
+                }
+
+                DetectedFileType.ZIP_BUNDLE -> {
+                    val outcome = extractDiffusionZip(tempFile, displayName, modelsDir)
+                    tempFile.delete()
+                    outcome
+                }
+
+                DetectedFileType.UNKNOWN -> {
+                    tempFile.delete()
+                    ImportOutcome.Error(inspected.error.ifBlank {
+                        "Unsupported or corrupted model file. Import a GGUF, mmproj, safetensors, or diffusion .zip bundle."
+                    })
+                }
             }
+        } catch (e: Exception) {
+            tempFile.delete()
+            AkhmLogger.logError("IMPORT", "Import failed", e)
+            return@withContext ImportOutcome.Error("Import failed: ${e.message ?: "unreadable file"}")
+        }
+    }
+
+    private fun extractDiffusionZip(zipFile: File, displayName: String, modelsDir: File): ImportOutcome {
+        val maxZipUncompressedBytes = 8L * 1024L * 1024L * 1024L // 8 GB cap
+        val freeBytes = availableBytes(modelsDir)
+        val bundleDir = File(modelsDir, "bundle_${System.currentTimeMillis()}").apply { mkdirs() }
+        val bundleCanonical = bundleDir.canonicalPath + File.separator
+
+        var totalExtracted = 0L
+        var entryCount = 0
+        val extractedFiles = mutableListOf<File>()
+
+        try {
+            ZipInputStream(zipFile.inputStream().buffered()).use { zis ->
+                while (true) {
+                    val entry = zis.nextEntry ?: break
+                    entryCount++
+                    if (entryCount > 64) {
+                        throw IllegalArgumentException("Zip archive contains too many files.")
+                    }
+                    if (!AkhmValidators.isSafeZipPath(entry.name)) {
+                        throw SecurityException("Blocked unsafe path in zip archive: ${entry.name}")
+                    }
+                    if (entry.isDirectory) {
+                        zis.closeEntry()
+                        continue
+                    }
+                    val target = File(bundleDir, entry.name)
+                    if (!target.canonicalPath.startsWith(bundleCanonical)) {
+                        throw SecurityException("Blocked path traversal in zip archive.")
+                    }
+                    target.parentFile?.mkdirs()
+                    FileOutputStream(target).use { out ->
+                        val buf = ByteArray(128 * 1024)
+                        while (true) {
+                            val n = zis.read(buf)
+                            if (n <= 0) break
+                            totalExtracted += n
+                            if (totalExtracted > maxZipUncompressedBytes) {
+                                throw IllegalArgumentException("Zip bundle exceeds maximum allowed size.")
+                            }
+                            if (totalExtracted + (128L * 1024L * 1024L) > freeBytes) {
+                                throw IllegalArgumentException("Not enough free storage space to unpack zip bundle.")
+                            }
+                            out.write(buf, 0, n)
+                        }
+                    }
+                    extractedFiles.add(target)
+                    zis.closeEntry()
+                }
+            }
+        } catch (e: Exception) {
+            bundleDir.deleteRecursively()
+            return ImportOutcome.Error(e.message ?: "Invalid or unsafe zip archive.")
+        }
+
+        // Classify extracted files by content & role
+        var mainModel: File? = null
+        var vaeFile: File? = null
+        var taesdFile: File? = null
+        var clipLFile: File? = null
+        var clipGFile: File? = null
+        var t5xxlFile: File? = null
+        var configProfile: DiffusionProfile? = null
+        var hasExplicitConfigMode = false
+
+        for (f in extractedFiles) {
+            val lower = f.name.lowercase()
+            if (lower.endsWith(".json") && f.length() <= 64 * 1024L) {
+                parseBundleConfigJson(f)?.let { (prof, hasMode) ->
+                    configProfile = prof
+                    hasExplicitConfigMode = hasMode
+                }
+                continue
+            }
+            if (!(lower.endsWith(".gguf") || lower.endsWith(".safetensors") || lower.endsWith(".ckpt"))) {
+                continue
+            }
+            when {
+                lower.contains("taesd") || lower.contains("taef1") -> taesdFile = f
+                lower.contains("vae") -> vaeFile = f
+                lower.contains("clip_l") || lower.contains("clip-l") -> clipLFile = f
+                lower.contains("clip_g") || lower.contains("clip-g") -> clipGFile = f
+                lower.contains("t5xxl") || lower.contains("t5") -> t5xxlFile = f
+                else -> {
+                    if (mainModel == null || f.length() > mainModel.length()) {
+                        mainModel = f
+                    }
+                }
+            }
+        }
+
+        if (mainModel == null) {
+            bundleDir.deleteRecursively()
+            return ImportOutcome.Error("Zip archive does not contain a supported diffusion model (.gguf or .safetensors).")
+        }
+
+        val inspected = ModelInspector.inspectFile(mainModel)
+        val profile = (configProfile ?: DiffusionProfile()).copy(
+            architecture = configProfile?.architecture?.ifBlank { inspected.architecture } ?: inspected.architecture
+        )
+        val model = LocalModel(
+            name = cleanModelDisplayName(displayName),
+            path = mainModel.absolutePath,
+            type = "DIFFUSION",
+            sizeBytes = totalExtracted,
+            fingerprint = ModelInspector.computeFingerprint(mainModel),
+            architecture = inspected.architecture,
+            diffusionProfileJson = profile.toJson(),
+            bundleDir = bundleDir.absolutePath,
+            vaePath = vaeFile?.absolutePath ?: "",
+            taesdPath = taesdFile?.absolutePath ?: "",
+            clipLPath = clipLFile?.absolutePath ?: "",
+            clipGPath = clipGFile?.absolutePath ?: "",
+            t5xxlPath = t5xxlFile?.absolutePath ?: ""
+        )
+        val id = db.upsertModel(model)
+        return ImportOutcome.Imported(model.copy(id = id), needsDiffusionModeChoice = !hasExplicitConfigMode)
+    }
+
+    private fun parseBundleConfigJson(file: File): Pair<DiffusionProfile, Boolean>? {
+        return runCatching {
+            val j = JSONObject(file.readText())
+            val hasMode = j.has("mode")
+            val mode = DiffusionMode.fromName(j.optString("mode", "NORMAL"))
+            val prof = DiffusionProfile(
+                width = j.optInt("width", 512).coerceIn(256, 1024),
+                height = j.optInt("height", 512).coerceIn(256, 1024),
+                steps = j.optInt("steps", mode.defaultSteps).coerceIn(1, 50),
+                sampler = j.optString("sampler", mode.defaultSampler).ifBlank { mode.defaultSampler },
+                cfgScale = j.optDouble("cfgScale", j.optDouble("cfg_scale", mode.defaultCfg.toDouble()))
+                    .toFloat().coerceIn(0.5f, 20f),
+                mode = mode,
+                architecture = j.optString("architecture", "")
+            )
+            prof to hasMode
         }.getOrNull()
     }
 
-    suspend fun prepareAttachment(uri: Uri, kind: String, visionMaxTokens: Int = 256): Result<ChatAttachment> = withContext(Dispatchers.IO) {
-        runCatching {
-            val name = queryDisplayName(uri)
-            when (kind) {
-                "IMAGE" -> {
-                    val attDir = File(context.filesDir, "attachments").apply { mkdirs() }
-                    val outFile = File(attDir, "img_${System.currentTimeMillis()}.jpg")
+    // ---- LLM Loading, Single-Model-In-RAM Swap, KV Persistence ----
 
-                    val rotationDeg = readExifRotationDegrees(uri)
-                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    val boundsStream = context.contentResolver.openInputStream(uri)
-                        ?: error("Cannot open selected image stream.")
-                    boundsStream.use { inp ->
-                        BitmapFactory.decodeStream(inp, null, bounds)
-                    }
-
-                    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
-                        error("Selected file is not a supported image format.")
-                    }
-
-                    val maxEdge = if (visionMaxTokens <= 256) 448 else 512
-                    val sample = AkhmValidators.computeInSampleSize(bounds.outWidth, bounds.outHeight, maxEdge)
-                    val decodeOpts = BitmapFactory.Options().apply {
-                        inSampleSize = sample
-                        inPreferredConfig = Bitmap.Config.ARGB_8888
-                    }
-                    val decoded = try {
-                        context.contentResolver.openInputStream(uri)?.use { inp ->
-                            BitmapFactory.decodeStream(inp, null, decodeOpts)
-                        }
-                    } catch (oom: OutOfMemoryError) {
-                        AkhmLogger.logError("IMAGE", "OOM decoding image ${bounds.outWidth}x${bounds.outHeight}", oom)
-                        error("Image too large for available RAM.")
-                    } ?: error("Cannot decode selected image.")
-
-                    val oriented = applyRotation(decoded, rotationDeg)
-                    val w = oriented.width.coerceAtLeast(1)
-                    val h = oriented.height.coerceAtLeast(1)
-                    val scale = if (maxOf(w, h) > maxEdge) maxEdge.toFloat() / maxOf(w, h).toFloat() else 1f
-                    val targetW = ((w * scale).toInt().coerceAtLeast(28) / 2) * 2
-                    val targetH = ((h * scale).toInt().coerceAtLeast(28) / 2) * 2
-                    val scaled = if (targetW != w || targetH != h) {
-                        Bitmap.createScaledBitmap(oriented, targetW, targetH, true).also {
-                            if (it !== oriented) oriented.recycle()
-                        }
-                    } else {
-                        oriented
-                    }
-                    try {
-                        val cachedRgb = packBitmapToDirectRgb(scaled)
-                        synchronized(rgbCacheLock) {
-                            rgbCache[outFile.absolutePath] = cachedRgb
-                        }
-                        FileOutputStream(outFile).use { out ->
-                            if (!scaled.compress(Bitmap.CompressFormat.JPEG, 88, out)) {
-                                error("Failed to encode normalized JPEG.")
-                            }
-                            out.flush()
-                        }
-                    } finally {
-                        scaled.recycle()
-                    }
-                    AkhmLogger.logInfo("IMAGE", "Prepared $name -> ${targetW}x${targetH} (rot=${rotationDeg}deg, ${outFile.length() / 1024} KB JPEG)")
-                    ChatAttachment(name = name, kind = "IMAGE", localPath = outFile.absolutePath)
-                }
-                "TXT" -> {
-                    val text = context.contentResolver.openInputStream(uri)?.use { inp ->
-                        BufferedReader(InputStreamReader(inp, Charsets.UTF_8)).use { br ->
-                            val sb = StringBuilder()
-                            val buf = CharArray(4096)
-                            var n: Int
-                            while (br.read(buf).also { n = it } != -1 && sb.length < 16_000) {
-                                sb.append(buf, 0, n)
-                            }
-                            sb.toString()
-                        }
-                    } ?: error("Cannot read text file.")
-                    ChatAttachment(name = name, kind = "TXT", extractedText = AkhmValidators.truncateToCharBudget(text, 16_000))
-                }
-                "DOCX" -> {
-                    val xml = context.contentResolver.openInputStream(uri)?.use { inp ->
-                        readDocxDocumentXml(inp)
-                    } ?: error("Not a valid DOCX archive (missing word/document.xml).")
-                    val text = AkhmValidators.extractDocxXmlText(xml, 16_000)
-                    ChatAttachment(name = name, kind = "DOCX", extractedText = AkhmValidators.truncateToCharBudget(text, 16_000))
-                }
-                "PDF" -> {
-                    ensurePdfBoxInit()
-                    val fileSize = runCatching {
-                        context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
-                            if (c.moveToFirst()) c.getLong(0) else -1L
-                        }
-                    }.getOrNull() ?: -1L
-                    if (fileSize > MAX_PDF_BYTES) {
-                        error("PDF is too large (${fileSize / (1024 * 1024)} MB; max ${MAX_PDF_BYTES / (1024 * 1024)} MB).")
-                    }
-                    val deadlineMs = System.currentTimeMillis() + MAX_PDF_PARSE_MS
-                    val text = context.contentResolver.openInputStream(uri)?.use { inp ->
-                        PDDocument.load(inp).use { doc ->
-                            val stripper = PDFTextStripper()
-                            val sb = StringBuilder()
-                            val pages = doc.numberOfPages.coerceAtMost(25)
-                            for (p in 1..pages) {
-                                if (System.currentTimeMillis() > deadlineMs) {
-                                    sb.append("\n...[PDF parsing time limit reached]")
-                                    break
-                                }
-                                stripper.startPage = p
-                                stripper.endPage = p
-                                sb.append(stripper.getText(doc)).append('\n')
-                                if (sb.length >= 16_000) break
-                            }
-                            sb.toString()
-                        }
-                    } ?: error("Cannot read PDF.")
-                    ChatAttachment(name = name, kind = "PDF", extractedText = AkhmValidators.truncateToCharBudget(text, 16_000))
-                }
-                else -> error("Unsupported attachment type: $kind")
-            }
-        }.onFailure {
-            AkhmLogger.logError("ATTACH", "Attachment prepare failed ($kind)", it)
-        }
+    sealed class LoadResult {
+        data class Ready(val info: ModelRuntimeInfo, val notice: String = "") : LoadResult()
+        data class Error(val message: String) : LoadResult()
     }
 
-    /**
-     * A1: Bounded DOCX XML reader (max 4 MB decompressed) to protect against zip bombs.
-     */
-    internal fun readDocxDocumentXml(input: InputStream, maxBytes: Int = MAX_DOCX_XML_BYTES): String? {
-        ZipInputStream(input).use { zis ->
-            var e = zis.nextEntry
-            while (e != null) {
-                if (AkhmValidators.isSafeZipPath(e.name) && e.name == "word/document.xml") {
-                    val out = ByteArrayOutputStream()
-                    val buf = ByteArray(8192)
-                    var total = 0
-                    var n: Int
-                    while (zis.read(buf).also { n = it } != -1) {
-                        total += n
-                        if (total > maxBytes) {
-                            error("DOCX document.xml exceeds ${maxBytes / (1024 * 1024)} MB safety limit.")
-                        }
-                        out.write(buf, 0, n)
-                    }
-                    return out.toString(Charsets.UTF_8.name())
-                }
-                zis.closeEntry()
-                e = zis.nextEntry
-            }
-        }
-        return null
-    }
-
-    suspend fun loadLlm(
+    suspend fun loadLlmModel(
         model: LocalModel,
-        settings: InferenceSettings,
-        resolvedMmprojPath: String = model.mmprojPath
-    ): Boolean = withContext(nativeDispatcher) {
-        if (!AkhmNative.llmAvailable) {
-            AkhmLogger.logError("LLM", "libakhm_llm.so unavailable")
-            return@withContext false
+        overrideUserRetry: Boolean = false
+    ): LoadResult = withContext(Dispatchers.IO) {
+        cancelIdleTuning()
+        if (!File(model.path).exists()) {
+            return@withContext LoadResult.Error("Model file no longer exists on disk.")
         }
-        val health = inspectDeviceHealth()
-        val budget = AkhmValidators.computeAdaptiveBudget(
-            bigCores = health.bigCoreCount,
-            totalCores = health.totalCores,
-            thermalStatus = health.thermalStatus,
-            availRamMb = health.availRamMb,
-            lowMemThresholdMb = health.lowMemThresholdMb,
-            requestedCtx = settings.nCtx,
-            requestedKvQ8 = settings.kvQ8,
-            thermalHeadroom = health.thermalHeadroom
-        )
-        val genT = if (settings.expGenThreads > 0) settings.expGenThreads.coerceIn(1, 8) else budget.genThreads
-        val batchT = if (settings.expBatchThreads > 0) settings.expBatchThreads.coerceIn(genT, 8) else budget.batchThreads
-        val effectiveMmproj = if (resolvedMmprojPath == "NONE") "" else resolvedMmprojPath
+        if (overrideUserRetry) {
+            engineClient.clearCrashLoopBlock(model.fingerprint)
+        } else if (engineClient.isCrashLoopBlocked(model.fingerprint)) {
+            return@withContext LoadResult.Error(
+                "This model previously crashed the engine while loading. Tap it in the Model sheet to try loading again."
+            )
+        }
 
-        setLoadingSentinel(model.path)
+        // Single model in RAM: unload diffusion model if loaded
+        if (loadedSd != null) {
+            engineClient.withService { it.sdUnload() }
+            loadedSd = null
+        }
+
+        // Save current chat KV state before switching models
+        if (loadedLlm != null && loadedLlm?.path != model.path && activeConversationId > 0L) {
+            saveActiveChatKvState()
+        }
+
+        // Pre-load RAM check
+        val mem = RamGuard.readDeviceMemory(appContext)
+        val mmprojSize = if (model.mmprojPath.isNotBlank() && File(model.mmprojPath).exists()) {
+            File(model.mmprojPath).length()
+        } else 0L
+        val targetCtx = minOf(4096, model.contextLimit.coerceAtLeast(512))
+        val ramFit = RamGuard.estimateLlmLoad(
+            modelSizeBytes = model.sizeBytes,
+            mmprojSizeBytes = mmprojSize,
+            requestedCtx = targetCtx,
+            modelCtxLimit = model.contextLimit,
+            availRamMb = mem.availMb,
+            totalRamMb = mem.totalMb
+        )
+        if (ramFit.label == RamFitLabel.TOO_LARGE) {
+            return@withContext LoadResult.Error(ramFit.notice)
+        }
+
+        val tuning = loadLlmTuning(model.fingerprint)
+        val effGen = ThermalGovernor.applyScale(tuning.genThreads, thermalGovernor.currentScale)
+        val effBatch = ThermalGovernor.applyScale(tuning.batchThreads, thermalGovernor.currentScale)
+
+        val svc = engineClient.ensureConnected()
+            ?: return@withContext LoadResult.Error("Could not start the isolated engine process.")
+
+        engineClient.markLoadingStart(model.fingerprint)
         val ok = try {
-            AkhmNative.nativeLlmLoad(
-                modelPath = model.path,
-                mmprojPath = effectiveMmproj,
-                nCtx = budget.safeCtx,
-                nThreads = genT,
-                nThreadsBatch = batchT,
-                useMmap = settings.useMmap,
-                kvQ8 = budget.useKvQ8,
-                visionMaxTokens = settings.visionMaxTokens,
-                expPoll = settings.expPoll,
-                expUbatch = settings.expUbatch
+            svc.llmLoad(
+                model.path,
+                model.mmprojPath,
+                ramFit.recommendedCtx,
+                effGen,
+                effBatch,
+                true, // mmap on, mlock off
+                tuning.nBatch,
+                tuning.nUbatch,
+                tuning.pollLevel,
+                tuning.pinGenCluster,
+                tuning.pinBatchCluster,
+                tuning.batchAllowLittle,
+                256
             )
+        } catch (e: Exception) {
+            false
         } finally {
-            setLoadingSentinel(null)
+            engineClient.markLoadingFinished()
         }
 
-        activeLlmPath = if (ok) model.path else null
-        activeHasVision = if (ok) AkhmNative.nativeLlmHasVision() else false
-        activeSupportsThinking = if (ok) AkhmNative.nativeLlmSupportsThinking() else false
-        activeThinkingStyle = if (ok) AkhmNative.nativeLlmThinkingStyleUtf8().toString(Charsets.UTF_8) else "NONE"
-        activeThinkingCapability = when {
-            !ok || !activeSupportsThinking -> ThinkingCapability.UNSUPPORTED
-            activeThinkingStyle.startsWith("ALWAYS_ON") -> ThinkingCapability.ALWAYS_ON
-            else -> ThinkingCapability.TOGGLEABLE
+        if (!ok) {
+            val err = engineClient.withService { it.llmLastErrorUtf8().toString(Charsets.UTF_8) }
+                ?.ifBlank { "Model could not be loaded (unsupported architecture or insufficient memory)." }
+                ?: "Engine stopped while loading model."
+            return@withContext LoadResult.Error(err)
         }
-        lastTemplateOpenedThink = false
-        lastMetrics = null
-        lastGovernorNotice = if (ok) budget.notice else ""
-        lastVisionWarning = ""
-        loadedConfig = if (ok) {
-            LoadedModelConfig(
-                modelPath = model.path,
-                mmprojPath = effectiveMmproj,
-                nCtx = settings.nCtx,
-                kvQ8 = settings.kvQ8,
-                useMmap = settings.useMmap,
-                visionMaxTokens = settings.visionMaxTokens,
-                genThreads = genT,
-                batchThreads = batchT,
-                expPoll = settings.expPoll,
-                expUbatch = settings.expUbatch
+
+        val infoJson = engineClient.withService { it.llmModelInfoJsonUtf8().toString(Charsets.UTF_8) } ?: ""
+        val info = ModelRuntimeInfo.fromJson(infoJson)
+        loadedLlm = model
+        loadedLlmInfo = info
+        lastLlmTuning = tuning
+        setLastPickedLlmPath(model.path)
+
+        // Pre-decode system prompt if configured
+        val sysPrompt = loadSettings().systemPrompt
+        if (sysPrompt.isNotBlank()) {
+            predecodeSystemPrompt(sysPrompt, loadSettings().enableThinking && info.supportsThinking)
+        }
+
+        // Restore active chat KV state if present for this conversation + model
+        if (activeConversationId > 0L) {
+            restoreChatKvState(activeConversationId)
+        }
+
+        val notices = mutableListOf<String>()
+        if (ramFit.notice.isNotBlank()) notices.add(ramFit.notice)
+        if (info.usedChatmlFallback) notices.add("No chat template in file — using ChatML.")
+        val combinedNotice = notices.joinToString(" ")
+        if (combinedNotice.isNotBlank()) onEngineNotice?.invoke(combinedNotice)
+
+        // Schedule idle background tuning if not finished yet
+        scheduleIdleTuningIfNeeded(model, info)
+
+        LoadResult.Ready(info, combinedNotice)
+    }
+
+    suspend fun predecodeSystemPrompt(systemPrompt: String, enableThinking: Boolean) {
+        if (loadedLlm == null || systemPrompt.isBlank()) return
+        engineClient.withService { svc ->
+            val formatted = svc.llmFormatChatUtf8(
+                arrayOf("system"),
+                arrayOf(systemPrompt),
+                false,
+                enableThinking
             )
-        } else null
+            if (formatted.isNotEmpty()) {
+                svc.llmPredecodeSystemUtf8(formatted)
+            }
+        }
+    }
 
+    suspend fun saveActiveChatKvState() {
+        val llm = loadedLlm ?: return
+        val convId = activeConversationId
+        if (convId <= 0L || llm.fingerprint.isBlank()) return
+        val file = kvStore.stateFileFor(convId, llm.fingerprint)
+        val ok = engineClient.withService { svc ->
+            svc.llmSaveChatState(file.absolutePath, llm.fingerprint)
+        } ?: false
         if (ok) {
-            clearModelCrashMark(model.path)
-            AkhmLogger.logInfo(
-                "LLM",
-                "Loaded ${model.name} (vision=$activeHasVision, think=$activeThinkingCapability/$activeThinkingStyle, " +
-                    "genT=$genT, batchT=$batchT, ctx=${budget.safeCtx}, kv=${if (budget.useKvQ8) "Q8_0" else "F16"})"
-            )
-            val warn = lastNativeError()
-            if (warn.isNotBlank()) {
-                lastVisionWarning = warn
-                AkhmLogger.logError("LLM", "Post-load warning: $warn")
-            }
-        } else {
-            AkhmLogger.logError("LLM", "Failed to load ${model.name}: ${lastNativeError()}")
+            kvStore.enforceCap(protectFile = file)
         }
-        ok
     }
 
-    suspend fun unloadLlmSync() = withContext(nativeDispatcher) {
-        if (AkhmNative.llmAvailable) {
-            AkhmNative.nativeLlmStop(0L)
-            AkhmNative.nativeLlmUnload()
-        }
-        activeLlmPath = null
-        activeHasVision = false
-        activeSupportsThinking = false
-        activeThinkingCapability = ThinkingCapability.UNSUPPORTED
-        activeThinkingStyle = "NONE"
-        lastTemplateOpenedThink = false
-        loadedConfig = null
+    suspend fun restoreChatKvState(conversationId: Long): Boolean {
+        val llm = loadedLlm ?: return false
+        if (conversationId <= 0L || llm.fingerprint.isBlank()) return false
+        val file = kvStore.stateFileFor(conversationId, llm.fingerprint)
+        if (!file.exists()) return false
+        return engineClient.withService { svc ->
+            svc.llmLoadChatState(file.absolutePath, llm.fingerprint)
+        } ?: false
     }
 
-    /**
-     * D1: Builds multi-turn history with `<__media__>` markers placed in each original user turn
-     * that had attached images, and returns the flat ordered list of existing image paths.
-     * Deleted image files are noted cleanly in the prompt text so the model & user know.
-     */
-    fun buildHistoryPayload(
-        history: List<ChatMessage>,
-        systemPrompt: String,
-        visionEnabled: Boolean
-    ): Triple<List<String>, List<String>, List<String>> {
-        val roles = mutableListOf<String>()
-        val contents = mutableListOf<String>()
-        val orderedImages = mutableListOf<String>()
-
-        val sys = systemPrompt.trim()
-        if (sys.isNotBlank()) {
-            roles.add("system")
-            contents.add(sys)
-        }
-
-        for (m in history) {
-            roles.add(m.role)
-            val baseText = if (m.role == "user" && m.llmPrompt.isNotBlank()) m.llmPrompt else m.content
-            val cleanText = AkhmValidators.sanitizeMediaMarkers(baseText)
-            if (m.role == "user" && m.imagePaths.isNotEmpty() && visionEnabled) {
-                val existing = mutableListOf<String>()
-                var missingCount = 0
-                for (p in m.imagePaths) {
-                    if (p.isNotBlank() && File(p).exists()) {
-                        existing.add(p)
-                    } else {
-                        missingCount++
-                    }
-                }
-                val prefix = buildString {
-                    repeat(existing.size) { append("${AkhmValidators.MEDIA_MARKER}\n") }
-                    if (missingCount > 0) {
-                        append("[Note: $missingCount previously attached image file(s) are no longer on disk.]\n")
-                    }
-                }
-                orderedImages.addAll(existing)
-                contents.add(prefix + cleanText)
-            } else {
-                contents.add(cleanText)
-            }
-        }
-        return Triple(roles, contents, orderedImages)
+    fun onConversationDeleted(conversationId: Long) {
+        kvStore.deleteForConversation(conversationId)
+        db.deleteConversation(conversationId)
     }
 
-    suspend fun generateLlm(
-        genId: Long,
+    fun onModelDeleted(model: LocalModel) {
+        if (loadedLlm?.id == model.id) {
+            scope.launch { engineClient.withService { it.llmUnload() } }
+            loadedLlm = null
+            loadedLlmInfo = ModelRuntimeInfo()
+        }
+        if (loadedSd?.id == model.id) {
+            scope.launch { engineClient.withService { it.sdUnload() } }
+            loadedSd = null
+        }
+        if (model.fingerprint.isNotBlank()) {
+            kvStore.deleteForModel(model.fingerprint)
+        }
+        db.deleteModel(model)
+    }
+
+    // ---- Chat Generation ----
+
+    data class GenerationResult(
+        val fullRawText: String,
+        val openedThinkInPrompt: Boolean,
+        val metrics: InferenceMetrics,
+        val speedReport: SpeedReport?,
+        val error: String = ""
+    )
+
+    suspend fun generateChatReply(
         history: List<ChatMessage>,
         settings: InferenceSettings,
-        @Suppress("UNUSED_PARAMETER") imagePaths: List<String> = emptyList(),
-        onToken: (ByteArray) -> Unit
-    ): Float = withContext(nativeDispatcher) {
-        if (!AkhmNative.llmAvailable || activeLlmPath == null) return@withContext -1f
+        attachments: List<ChatAttachment>,
+        onTokenChunk: (String) -> Unit
+    ): GenerationResult = withContext(Dispatchers.IO) {
+        cancelIdleTuning()
 
-        // D5: Re-check thermals between generations and record any notice
-        val health = inspectDeviceHealth()
-        if (health.thermalThrottled) {
-            lastGovernorNotice = "Thermal status: ${health.thermalLabel}. Reload model to apply reduced thread budget."
+        // If SD model is loaded, swap back to the last LLM model automatically
+        if (loadedLlm == null) {
+            val lastPath = getLastPickedLlmPath()
+            val candidate = db.listModels().firstOrNull { it.type == "GGUF" && it.path == lastPath }
+                ?: db.listModels().firstOrNull { it.type == "GGUF" }
+            if (candidate == null) {
+                return@withContext GenerationResult("", false, InferenceMetrics(), null, "No language model imported.")
+            }
+            val lr = loadLlmModel(candidate)
+            if (lr is LoadResult.Error) {
+                return@withContext GenerationResult("", false, InferenceMetrics(), null, lr.message)
+            }
         }
 
-        val effectiveThink = when (activeThinkingCapability) {
-            ThinkingCapability.UNSUPPORTED -> false
-            ThinkingCapability.ALWAYS_ON -> true
-            ThinkingCapability.TOGGLEABLE -> settings.enableThinking
-        }
+        val llm = loadedLlm ?: return@withContext GenerationResult("", false, InferenceMetrics(), null, "No model loaded.")
+        val info = loadedLlmInfo
+        val svc = engineClient.ensureConnected()
+            ?: return@withContext GenerationResult("", false, InferenceMetrics(), null, "Engine unavailable.")
 
-        // D6: Whole-turn context budgeting preserving system instructions and newest user turn
-        val maxPromptTokens = (loadedConfig?.nCtx ?: settings.nCtx).coerceAtLeast(512) - 128
-        val budgetedHistory = AkhmValidators.budgetTurnsToTokenLimit(history, maxPromptTokens) { candidate ->
-            val (r, c, _) = buildHistoryPayload(candidate, settings.systemPrompt, activeHasVision)
-            val rendered = AkhmNative.nativeLlmFormatChatUtf8(
-                roles = r.map { it.toByteArray(Charsets.UTF_8) }.toTypedArray(),
-                contents = c.map { it.toByteArray(Charsets.UTF_8) }.toTypedArray(),
-                addAssistant = true,
-                enableThinking = effectiveThink
+        val enableThinking = settings.enableThinking && info.supportsThinking
+        val tuning = loadLlmTuning(llm.fingerprint)
+
+        // Collect images (512 px default, 768 px for screenshots/PDF pages, clamped to model vision limit)
+        val imagePaths = mutableListOf<String>()
+        val imageMaxEdges = mutableListOf<Int>()
+        for (att in attachments) {
+            if (att.kind == "IMAGE" && att.localPath.isNotBlank() && File(att.localPath).exists()) {
+                imagePaths.add(att.localPath)
+                val target = if (att.isScreenshotOrPdf) 768 else 512
+                imageMaxEdges.add(minOf(target, info.visionMaxImageEdge.coerceAtLeast(256)))
+            }
+        }
+        if (imagePaths.isNotEmpty() && !info.hasVision) {
+            return@withContext GenerationResult(
+                "", false, InferenceMetrics(), null,
+                "This model has no paired vision projector (mmproj). Import and pair a matching mmproj in the Model sheet to send images."
             )
-            AkhmNative.nativeLlmCountTokensUtf8(rendered)
         }
 
-        val (roles, contents, allValidImages) = buildHistoryPayload(
-            history = budgetedHistory,
-            systemPrompt = settings.systemPrompt,
-            visionEnabled = activeHasVision
+        // Build roles/contents using Jinja chat template in llama.cpp
+        val rolesList = mutableListOf<String>()
+        val contentsList = mutableListOf<String>()
+        var systemKeepTokens = 0
+
+        if (settings.systemPrompt.isNotBlank()) {
+            rolesList.add("system")
+            contentsList.add(settings.systemPrompt)
+            val sysFormatted = svc.llmFormatChatUtf8(arrayOf("system"), arrayOf(settings.systemPrompt), false, enableThinking)
+            systemKeepTokens = svc.llmCountTokensUtf8(sysFormatted).coerceAtLeast(0)
+        }
+
+        // Budget turns so we never exceed activeCtx - 256
+        val maxPromptTokens = (info.activeCtx - 256).coerceAtLeast(256)
+        val budgetedHistory = AkhmValidators.budgetTurnsToTokenLimit(history, maxPromptTokens) { slice ->
+            val r = (rolesList + slice.map { it.role }).toTypedArray()
+            val c = (contentsList + slice.map { it.llmPrompt.ifBlank { it.content } }).toTypedArray()
+            val fmt = svc.llmFormatChatUtf8(r, c, true, enableThinking)
+            svc.llmCountTokensUtf8(fmt)
+        }
+
+        for (m in budgetedHistory) {
+            rolesList.add(m.role)
+            contentsList.add(m.llmPrompt.ifBlank { m.content })
+        }
+
+        val promptBytes = svc.llmFormatChatUtf8(
+            rolesList.toTypedArray(),
+            contentsList.toTypedArray(),
+            true,
+            enableThinking
+        )
+        if (promptBytes.isEmpty()) {
+            return@withContext GenerationResult("", false, InferenceMetrics(), null, "Failed to format chat prompt.")
+        }
+
+        val genId = genIdCounter.incrementAndGet()
+        activeGenId = genId
+        isGenerating = true
+        val rawSb = StringBuilder()
+
+        if (tuning.useAdpf && adpfHelper.isSupported) {
+            adpfHelper.startSession()
+        }
+
+        val cb = object : IEngineCallback.Stub() {
+            override fun onTokenUtf8(cbGenId: Long, utf8Bytes: ByteArray?) {
+                if (cbGenId != genId || utf8Bytes == null || utf8Bytes.isEmpty()) return
+                val piece = utf8Bytes.toString(Charsets.UTF_8)
+                synchronized(rawSb) { rawSb.append(piece) }
+                onTokenChunk(piece)
+            }
+
+            override fun onSdProgress(step: Int, totalSteps: Int, stepSeconds: Float) {}
+        }
+
+        val tps = try {
+            svc.llmGenerateUtf8(
+                genId,
+                promptBytes,
+                imagePaths.toTypedArray(),
+                imageMaxEdges.toIntArray(),
+                enableThinking,
+                if (enableThinking) 512 else 0,
+                settings.maxTokens,
+                settings.temp,
+                settings.topP,
+                settings.topK,
+                settings.repeatPenalty,
+                tuning.enableSpecNgram && info.canPartialRm,
+                systemKeepTokens,
+                cb
+            )
+        } catch (e: Exception) {
+            -1f
+        } finally {
+            isGenerating = false
+            adpfHelper.stopSession()
+        }
+
+        val openedThink = runCatching { svc.llmLastPromptOpenedThink() }.getOrDefault(false)
+        val rawMetrics = runCatching { svc.llmLastMetrics() }.getOrDefault(FloatArray(9))
+        val metrics = InferenceMetrics(
+            ttftMs = rawMetrics.getOrElse(0) { 0f },
+            prefillTps = rawMetrics.getOrElse(1) { 0f },
+            decodeTps = rawMetrics.getOrElse(2) { if (tps > 0f) tps else 0f },
+            reusedTokens = rawMetrics.getOrElse(3) { 0f }.toInt(),
+            promptTokens = rawMetrics.getOrElse(4) { 0f }.toInt(),
+            genTokens = rawMetrics.getOrElse(5) { 0f }.toInt(),
+            specDrafted = rawMetrics.getOrElse(6) { 0f }.toInt(),
+            specAccepted = rawMetrics.getOrElse(7) { 0f }.toInt(),
+            loadTimeMs = rawMetrics.getOrElse(8) { info.loadTimeMs.toFloat() }
         )
 
-        val promptUtf8 = AkhmNative.nativeLlmFormatChatUtf8(
-            roles = roles.map { it.toByteArray(Charsets.UTF_8) }.toTypedArray(),
-            contents = contents.map { it.toByteArray(Charsets.UTF_8) }.toTypedArray(),
-            addAssistant = true,
-            enableThinking = effectiveThink
-        )
-        lastTemplateOpenedThink = effectiveThink && AkhmNative.nativeLlmLastPromptOpenedThink()
+        if (tps < 0f && rawSb.isEmpty()) {
+            val err = runCatching { svc.llmLastErrorUtf8().toString(Charsets.UTF_8) }.getOrDefault("Generation failed.")
+            return@withContext GenerationResult("", openedThink, metrics, null, err.ifBlank { "Generation failed." })
+        }
 
-        val activeImgPaths = if (activeHasVision) allValidImages else emptyList()
-        val rgbBufs = arrayOfNulls<ByteBuffer>(activeImgPaths.size)
-        val rgbWidths = IntArray(activeImgPaths.size)
-        val rgbHeights = IntArray(activeImgPaths.size)
-        if (activeImgPaths.isNotEmpty()) {
-            activeImgPaths.forEachIndexed { i, p ->
-                val cached = loadOrDecodeCachedRgb(p)
-                if (cached != null) {
-                    rgbBufs[i] = cached.buffer
-                    rgbWidths[i] = cached.width
-                    rgbHeights[i] = cached.height
+        val rssMb = runCatching { svc.getEngineRssMb() }.getOrDefault(0L)
+        val cfgSummary = "t=${tuning.genThreads}/${tuning.batchThreads} pin=${tuning.pinGenCluster} " +
+            "batch=${tuning.nBatch}/${tuning.nUbatch} poll=${tuning.pollLevel} " +
+            "spec=${tuning.enableSpecNgram} adpf=${tuning.useAdpf} ctx=${info.activeCtx} mem=${info.memoryType}"
+
+        val report = SpeedReport(
+            modelName = llm.name,
+            loadTimeMs = info.loadTimeMs,
+            ttftMs = metrics.ttftMs,
+            prefillTps = metrics.prefillTps,
+            decodeTps = metrics.decodeTps,
+            secondsPerStep = 0.0,
+            peakRamMb = rssMb,
+            configSummary = cfgSummary
+        )
+        lastSpeedReport = report
+
+        // Persist updated KV state for this conversation
+        saveActiveChatKvState()
+
+        GenerationResult(
+            fullRawText = rawSb.toString(),
+            openedThinkInPrompt = openedThink,
+            metrics = metrics,
+            speedReport = report
+        )
+    }
+
+    fun stopActiveOperation() {
+        cancelIdleTuning()
+        val svc = engineClient.currentServiceOrNull() ?: return
+        runCatching { svc.llmCancelLoad() }
+        if (isGenerating && activeGenId > 0L) {
+            runCatching { svc.llmStop(activeGenId) }
+        }
+        if (isSdGenerating) {
+            runCatching { svc.sdCancel() }
+        }
+    }
+
+    // ---- Image Generation (Single-model-in-RAM swap + Across-generation tuning) ----
+
+    data class ImageGenResult(
+        val imagePath: String = "",
+        val secPerStep: Double = 0.0,
+        val totalSec: Double = 0.0,
+        val speedReport: SpeedReport? = null,
+        val error: String = ""
+    )
+
+    suspend fun generateImage(
+        prompt: String,
+        onProgress: (step: Int, totalSteps: Int, stepSeconds: Float) -> Unit
+    ): ImageGenResult = withContext(Dispatchers.IO) {
+        cancelIdleTuning()
+
+        val sdModel = loadedSd
+            ?: db.listModels().firstOrNull { it.type == "DIFFUSION" && it.path == getLastPickedSdPath() }
+            ?: db.listModels().firstOrNull { it.type == "DIFFUSION" }
+            ?: return@withContext ImageGenResult(
+                error = "No image model imported. Open Model in [+] to import a diffusion model (.gguf, .safetensors, or .zip)."
+            )
+
+        val svc = engineClient.ensureConnected()
+            ?: return@withContext ImageGenResult(error = "Engine process unavailable.")
+
+        val tuning = loadSdTuning(sdModel.fingerprint)
+        val profile = sdModel.diffusionProfile()
+
+        // Load SD model if not already loaded (saves LLM chat state, unloads LLM first)
+        if (loadedSd?.id != sdModel.id) {
+            if (loadedLlm != null) {
+                saveActiveChatKvState()
+                runCatching { svc.llmUnload() }
+                loadedLlm = null
+                loadedLlmInfo = ModelRuntimeInfo()
+            }
+
+            val mem = RamGuard.readDeviceMemory(appContext)
+            val ramFit = RamGuard.estimateDiffusionLoad(sdModel, mem.availMb, mem.totalMb)
+            if (ramFit.label == RamFitLabel.TOO_LARGE) {
+                return@withContext ImageGenResult(error = ramFit.notice)
+            }
+
+            val effThreads = ThermalGovernor.applyScale(tuning.threads, thermalGovernor.currentScale)
+            val isSplitDiffusion = sdModel.clipLPath.isNotBlank() || sdModel.t5xxlPath.isNotBlank()
+            engineClient.markLoadingStart(sdModel.fingerprint)
+            val ok = try {
+                svc.sdLoad(
+                    if (isSplitDiffusion) "" else sdModel.path,
+                    if (isSplitDiffusion) sdModel.path else "",
+                    sdModel.vaePath,
+                    sdModel.taesdPath,
+                    sdModel.clipLPath,
+                    sdModel.clipGPath,
+                    sdModel.t5xxlPath,
+                    "",
+                    effThreads,
+                    tuning.convDirect,
+                    tuning.flashAttn,
+                    true,
+                    ramFit.availableHeadroomMb.toInt()
+                )
+            } catch (e: Exception) {
+                false
+            } finally {
+                engineClient.markLoadingFinished()
+            }
+
+            if (!ok) {
+                val err = runCatching { svc.sdLastErrorUtf8().toString(Charsets.UTF_8) }
+                    .getOrDefault("Failed to load image model.")
+                return@withContext ImageGenResult(error = err.ifBlank { "Failed to load image model." })
+            }
+            loadedSd = sdModel
+            lastSdTuning = tuning
+            setLastPickedSdPath(sdModel.path)
+        }
+
+        val outDir = File(appContext.filesDir, "generated").apply { mkdirs() }
+        val outFile = File(outDir, "img_${System.currentTimeMillis()}.png")
+
+        isSdGenerating = true
+        val cb = object : IEngineCallback.Stub() {
+            override fun onTokenUtf8(genId: Long, utf8Bytes: ByteArray?) {}
+            override fun onSdProgress(step: Int, totalSteps: Int, stepSeconds: Float) {
+                onProgress(step, totalSteps, stepSeconds)
+            }
+        }
+
+        val rawJson = try {
+            svc.sdGenerateToFile(
+                prompt,
+                "",
+                profile.width,
+                profile.height,
+                profile.steps,
+                profile.cfgScale,
+                profile.sampler,
+                -1L,
+                outFile.absolutePath,
+                cb
+            )
+        } catch (e: Exception) {
+            """{"ok":false,"error":"Engine stopped during image generation."}"""
+        } finally {
+            isSdGenerating = false
+        }
+
+        val j = runCatching { JSONObject(rawJson) }.getOrNull()
+        if (j == null || !j.optBoolean("ok", false)) {
+            return@withContext ImageGenResult(error = j?.optString("error", "Image generation failed.") ?: "Image generation failed.")
+        }
+
+        val secPerStep = j.optDouble("secPerStep", 0.0)
+        val totalSec = j.optDouble("totalSec", 0.0)
+        val loadMs = runCatching { svc.sdLoadTimeMs() }.getOrDefault(0.0)
+        val rssMb = runCatching { svc.getEngineRssMb() }.getOrDefault(0L)
+
+        // Advance one-knob-at-a-time diffusion tuning for next load
+        if (secPerStep > 0.0) {
+            val nextTuning = SdTuner.recordAndAdvance(tuning, secPerStep, cpuTopo)
+            saveSdTuning(nextTuning)
+        }
+
+        val report = SpeedReport(
+            modelName = sdModel.name,
+            loadTimeMs = loadMs,
+            ttftMs = 0f,
+            prefillTps = 0f,
+            decodeTps = 0f,
+            secondsPerStep = secPerStep,
+            peakRamMb = rssMb,
+            configSummary = "sd ${profile.width}x${profile.height} steps=${profile.steps} ${profile.sampler} " +
+                "cfg=${profile.cfgScale} t=${tuning.threads} convDirect=${tuning.convDirect} fa=${tuning.flashAttn}"
+        )
+        lastSpeedReport = report
+
+        ImageGenResult(
+            imagePath = outFile.absolutePath,
+            secPerStep = secPerStep,
+            totalSec = totalSec,
+            speedReport = report
+        )
+    }
+
+    // ---- Idle One-Setting-At-A-Time LLM Auto-Tuner ----
+
+    fun cancelIdleTuning() {
+        idleTuneCancelled.set(true)
+        idleTuneJob?.cancel()
+        idleTuneJob = null
+    }
+
+    private fun scheduleIdleTuningIfNeeded(model: LocalModel, info: ModelRuntimeInfo) {
+        val current = loadLlmTuning(model.fingerprint)
+        if (current.tunedStep >= SpeedTuner.TOTAL_STEPS) return
+        cancelIdleTuning()
+        idleTuneCancelled.set(false)
+
+        idleTuneJob = scope.launch {
+            try {
+                // Wait briefly so the user can interact immediately; any message cancels tuning
+                delay(4000L)
+                if (idleTuneCancelled.get() || isGenerating || isSdGenerating || loadedLlm?.id != model.id) return@launch
+
+                var best = loadLlmTuning(model.fingerprint)
+                val probePrompt = "Count from 1 to 12 in digits separated by commas:".toByteArray(Charsets.UTF_8)
+
+                // Run deterministic greedy baseline probe (temp=0, 16 tokens)
+                val (baseOut, baseDecode, basePrefill) = runGreedyBenchProbe(probePrompt, best, info)
+                    ?: return@launch
+                if (baseOut.isBlank()) return@launch
+                var bestDecode = baseDecode
+                var bestPrefill = basePrefill
+
+                for (step in best.tunedStep until SpeedTuner.TOTAL_STEPS) {
+                    if (idleTuneCancelled.get() || isGenerating || isSdGenerating || loadedLlm?.id != model.id) return@launch
+                    val candidates = SpeedTuner.candidatesForStep(step, best, cpuTopo, info, adpfHelper.isSupported)
+                    for (cand in candidates) {
+                        if (idleTuneCancelled.get() || isGenerating || isSdGenerating || loadedLlm?.id != model.id) return@launch
+                        if (cand.requiresReload) {
+                            // Batch/ubatch reload trial only if safe
+                            continue
+                        }
+                        val (candOut, candDecode, candPrefill) = runGreedyBenchProbe(probePrompt, cand.config, info)
+                            ?: return@launch
+                        if (SpeedTuner.shouldAdopt(
+                                cand.axis, baseOut, candOut,
+                                bestDecode, candDecode, bestPrefill, candPrefill
+                            )
+                        ) {
+                            best = cand.config.copy(bestDecodeTps = candDecode, bestPrefillTps = candPrefill)
+                            bestDecode = candDecode
+                            bestPrefill = candPrefill
+                        }
+                    }
+                    best = best.copy(tunedStep = step + 1)
+                    saveLlmTuning(best)
+                    // Apply winning config immediately
+                    engineClient.withService { svc ->
+                        svc.llmUpdateTuning(
+                            ThermalGovernor.applyScale(best.genThreads, thermalGovernor.currentScale),
+                            ThermalGovernor.applyScale(best.batchThreads, thermalGovernor.currentScale),
+                            best.pollLevel,
+                            best.pinGenCluster,
+                            best.pinBatchCluster,
+                            best.batchAllowLittle
+                        )
+                    }
+                }
+            } catch (_: CancellationException) {
+                // Cancelled cleanly by new user message
+            } catch (e: Exception) {
+                AkhmLogger.logError("TUNER", "Idle tuner stopped", e)
+            }
+        }
+    }
+
+    private suspend fun runGreedyBenchProbe(
+        promptUtf8: ByteArray,
+        cfg: LlmTuningConfig,
+        info: ModelRuntimeInfo
+    ): Triple<String, Float, Float>? {
+        val svc = engineClient.currentServiceOrNull() ?: return null
+        if (idleTuneCancelled.get() || isGenerating) return null
+        svc.llmUpdateTuning(
+            ThermalGovernor.applyScale(cfg.genThreads, thermalGovernor.currentScale),
+            ThermalGovernor.applyScale(cfg.batchThreads, thermalGovernor.currentScale),
+            cfg.pollLevel,
+            cfg.pinGenCluster,
+            cfg.pinBatchCluster,
+            cfg.batchAllowLittle
+        )
+        svc.llmTrimCache()
+        val sb = StringBuilder()
+        val probeId = genIdCounter.incrementAndGet()
+        val cb = object : IEngineCallback.Stub() {
+            override fun onTokenUtf8(genId: Long, utf8Bytes: ByteArray?) {
+                if (genId == probeId && utf8Bytes != null) {
+                    synchronized(sb) { sb.append(utf8Bytes.toString(Charsets.UTF_8)) }
                 }
             }
+            override fun onSdProgress(step: Int, totalSteps: Int, stepSeconds: Float) {}
         }
+        val okTps = runCatching {
+            svc.llmGenerateUtf8(
+                probeId, promptUtf8, emptyArray(), IntArray(0),
+                false, 0, 16, 0f, 1.0f, 1, 1.0f,
+                cfg.enableSpecNgram && info.canPartialRm, 0, cb
+            )
+        }.getOrDefault(-1f)
+        if (okTps < 0f || idleTuneCancelled.get()) return null
+        val m = runCatching { svc.llmLastMetrics() }.getOrDefault(FloatArray(9))
+        return Triple(sb.toString(), m.getOrElse(2) { okTps }, m.getOrElse(1) { 0f })
+    }
 
-        val tps = AkhmNative.nativeLlmGenerateUtf8(
-            genId = genId,
-            promptUtf8 = promptUtf8,
-            imagePaths = activeImgPaths.toTypedArray(),
-            imageRgbs = rgbBufs,
-            imageWidths = rgbWidths,
-            imageHeights = rgbHeights,
-            enableThinking = effectiveThink,
-            reasoningBudget = settings.reasoningBudget,
-            maxTokens = settings.maxTokens,
-            temp = settings.temp,
-            topP = settings.topP,
-            topK = settings.topK,
-            repeatPenalty = settings.repeatPenalty,
-            callback = TokenCallback { bytes -> onToken(bytes) }
+    // ---- Attachments (Photo, PDF via built-in PdfRenderer, TXT) ----
+
+    suspend fun importPhotoAttachment(uri: Uri): ChatAttachment? = withContext(Dispatchers.IO) {
+        val name = resolveDisplayName(uri) ?: "photo_${System.currentTimeMillis()}.jpg"
+        val dir = File(appContext.filesDir, "attachments").apply { mkdirs() }
+        val dest = uniqueFile(dir, name.replace(Regex("[^A-Za-z0-9._-]"), "_"))
+        val copied = runCatching {
+            appContext.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(dest).use { output -> input.copyTo(output) }
+            } != null
+        }.getOrDefault(false)
+        if (!copied) return@withContext null
+        val isScreenshot = name.lowercase().contains("screenshot") || name.lowercase().contains("screen_")
+        ChatAttachment(
+            name = name,
+            kind = "IMAGE",
+            localPath = dest.absolutePath,
+            isScreenshotOrPdf = isScreenshot
         )
-        if (tps < 0f) {
-            AkhmLogger.logError("LLM_GEN", "Generation failed (images=${activeImgPaths.size}, vision=$activeHasVision): ${lastNativeError()}")
-        } else {
-            val m = runCatching { AkhmNative.nativeLlmLastMetrics() }.getOrNull()
-            if (m != null && m.size >= 6) {
-                lastMetrics = InferenceMetrics(
-                    ttftMs = m[0],
-                    prefillTps = m[1],
-                    decodeTps = m[2],
-                    reusedTokens = m[3].toInt(),
-                    promptTokens = m[4].toInt(),
-                    genTokens = m[5].toInt()
-                )
+    }
+
+    suspend fun importFileAttachment(uri: Uri): Pair<List<ChatAttachment>, String> = withContext(Dispatchers.IO) {
+        val name = resolveDisplayName(uri) ?: "file"
+        val mime = appContext.contentResolver.getType(uri)?.lowercase() ?: ""
+        val lower = name.lowercase()
+
+        if (lower.endsWith(".pdf") || mime.contains("pdf")) {
+            val hasVision = loadedLlmInfo.hasVision
+            val maxEdge = loadedLlmInfo.visionMaxImageEdge.coerceAtLeast(256)
+            val result = PdfProcessor.processPdf(appContext, uri, hasVision = hasVision, maxEdgeLimit = maxEdge)
+            return@withContext result.fold(
+                onSuccess = { res ->
+                    if (res.extractedText.isNotBlank()) {
+                        listOf(ChatAttachment(name = name, kind = "PDF", extractedText = res.extractedText)) to
+                            "Extracted text from ${res.pageCount} PDF page(s)."
+                    } else {
+                        val list = res.renderedPageImagePaths.mapIndexed { idx, imgPath ->
+                            ChatAttachment(
+                                name = "$name (p.${idx + 1})",
+                                kind = "IMAGE",
+                                localPath = imgPath,
+                                isScreenshotOrPdf = true
+                            )
+                        }
+                        val note = if (res.capped) {
+                            "Rendered first ${res.renderedPageImagePaths.size} of ${res.pageCount} PDF pages for vision."
+                        } else {
+                            "Rendered ${res.renderedPageImagePaths.size} PDF page(s) for vision."
+                        }
+                        list to note
+                    }
+                },
+                onFailure = { err ->
+                    emptyList<ChatAttachment>() to (err.message ?: "Could not process PDF.")
+                }
+            )
+        }
+
+        // Plain text / code / markdown file
+        val text = runCatching {
+            appContext.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+        }.getOrNull() ?: return@withContext emptyList<ChatAttachment>() to "Could not read text file."
+
+        val truncated = AkhmValidators.truncateToCharBudget(text, 16_000)
+        listOf(ChatAttachment(name = name, kind = "TXT", extractedText = truncated)) to ""
+    }
+
+    // ---- Utilities ----
+
+    private fun resolveDisplayName(uri: Uri): String? {
+        return runCatching {
+            appContext.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
             }
-        }
-        tps
+        }.getOrNull() ?: uri.lastPathSegment?.substringAfterLast('/')
     }
 
-    fun stopLlm(genId: Long) {
-        if (AkhmNative.llmAvailable) AkhmNative.nativeLlmStop(genId)
-    }
-
-    @Suppress("DEPRECATION")
-    fun trimMemory(level: Int) {
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE) {
-            synchronized(rgbCacheLock) { rgbCache.clear() }
-        }
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
-            if (AkhmNative.llmAvailable && activeLlmPath != null) {
-                AkhmLogger.logInfo("MEM", "Trimming native KV cache (level=$level)")
-                AkhmNative.nativeLlmTrimCache()
+    private fun resolveFileSize(uri: Uri): Long {
+        return runCatching {
+            appContext.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getLong(0) else -1L
             }
-        }
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE && activeLlmPath != null) {
-            AkhmLogger.logInfo("MEM", "Critical background memory trim (level=$level); unloading model to avoid LMKD kill")
-            shutdownAsync()
-        }
+        }.getOrNull() ?: -1L
     }
 
-    fun shutdownAsync() {
-        if (AkhmNative.llmAvailable) AkhmNative.nativeLlmStop(0L)
-        activeLlmPath = null
-        activeHasVision = false
-        activeSupportsThinking = false
-        activeThinkingCapability = ThinkingCapability.UNSUPPORTED
-        activeThinkingStyle = "NONE"
-        lastTemplateOpenedThink = false
-        loadedConfig = null
-        synchronized(rgbCacheLock) { rgbCache.clear() }
-        nativeDispatcher.executor.execute {
-            if (AkhmNative.llmAvailable) AkhmNative.nativeLlmUnload()
-        }
+    private fun availableBytes(dir: File): Long {
+        return runCatching {
+            val sf = StatFs(dir.absolutePath)
+            sf.availableBytes
+        }.getOrDefault(Long.MAX_VALUE)
     }
 
-    companion object {
-        const val MAX_DOCX_XML_BYTES = 4 * 1024 * 1024 // 4 MB zip-bomb cap
-        const val MAX_PDF_BYTES = 25L * 1024 * 1024 // 25 MB PDF size cap
-        const val MAX_PDF_PARSE_MS = 10_000L // 10 s PDF parse time cap
+    private fun uniqueFile(dir: File, name: String): File {
+        var f = File(dir, name)
+        if (!f.exists()) return f
+        val base = name.substringBeforeLast('.', name)
+        val ext = name.substringAfterLast('.', "")
+        var idx = 1
+        while (f.exists()) {
+            f = File(dir, if (ext.isNotEmpty()) "${base}_$idx.$ext" else "${base}_$idx")
+            idx++
+        }
+        return f
+    }
+
+    private fun cleanModelDisplayName(filename: String): String {
+        return filename
+            .removeSuffix(".gguf")
+            .removeSuffix(".safetensors")
+            .removeSuffix(".zip")
+            .replace('_', ' ')
+            .trim()
+            .ifBlank { "Local Model" }
     }
 }
