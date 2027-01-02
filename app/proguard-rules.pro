@@ -1,17 +1,19 @@
-# Keep JNI native bridges and callbacks intact under R8
+# Keep JNI native bridge and callback signatures intact under R8
 -keep class com.akhm.app.AkhmNative { *; }
 -keep interface com.akhm.app.TokenCallback { *; }
 -keep class * implements com.akhm.app.TokenCallback { *; }
--keep class com.akhm.sd.SdNative { *; }
--keep interface com.akhm.sd.SdProgressCallback { *; }
--keep class * implements com.akhm.sd.SdProgressCallback { *; }
 -keepclasseswithmembernames class * {
     native <methods>;
 }
 
-# Keep AIDL IPC interfaces and EngineService
--keep class com.akhm.app.engine.IEngineService { *; }
--keep class com.akhm.app.engine.IEngineService$* { *; }
--keep class com.akhm.app.engine.IEngineCallback { *; }
--keep class com.akhm.app.engine.IEngineCallback$* { *; }
--keep class com.akhm.app.engine.EngineService { *; }
+# Narrowed PdfBox-Android keep rules (only classes used for text extraction + resource loading)
+-keep class com.tom_roush.pdfbox.android.PDFBoxResourceLoader { *; }
+-keep class com.tom_roush.pdfbox.pdmodel.PDDocument { *; }
+-keep class com.tom_roush.pdfbox.text.PDFTextStripper { *; }
+-keep class com.tom_roush.pdfbox.pdmodel.font.** { *; }
+-keep class com.tom_roush.pdfbox.pdmodel.graphics.color.** { *; }
+-dontwarn com.tom_roush.pdfbox.**
+-dontwarn org.bouncycastle.**
+
+# Keep UIDT JobService entry point
+-keep class com.akhm.app.hub.ModelDownloadJobService { *; }

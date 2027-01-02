@@ -1,647 +1,656 @@
 package com.akhm.app.ui
 
 import android.app.Application
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.ContentValues
-import android.content.Context
-import android.content.Intent
 import android.net.Uri
 import android.os.Build
-import android.os.Environment
-import android.provider.MediaStore
-import androidx.core.content.FileProvider
+import android.os.Debug
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.akhm.app.data.models.ChatAttachment
 import com.akhm.app.data.models.ChatMessage
 import com.akhm.app.data.models.Conversation
-import com.akhm.app.data.models.DiffusionMode
-import com.akhm.app.data.models.DiffusionProfile
+import com.akhm.app.data.models.DeviceHealth
+import com.akhm.app.data.models.InferenceMetrics
 import com.akhm.app.data.models.InferenceSettings
 import com.akhm.app.data.models.LocalModel
-import com.akhm.app.data.models.ModelRuntimeInfo
-import com.akhm.app.data.models.SpeedReport
+import com.akhm.app.data.models.ThinkingCapability
 import com.akhm.app.inference.AkhmCore
+import com.akhm.app.ui.device.BenchmarkUiState
+import com.akhm.app.ui.models.ImportProgressState
 import com.akhm.app.util.AkhmLogger
 import com.akhm.app.util.AkhmValidators
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.security.MessageDigest
 
-data class KhanUiState(
+data class AppUiState(
+    val settings: InferenceSettings = InferenceSettings(),
+    val settingsLoaded: Boolean = false,
+    val showWelcomeDialog: Boolean = false,
+    val deviceHealth: DeviceHealth = DeviceHealth(
+        socLabel = "...",
+        bigCoreCount = 2,
+        totalCores = 8,
+        availRamMb = 0L,
+        lowMemThresholdMb = 0L,
+        totalRamMb = 0L,
+        thermalStatus = 0,
+        thermalHeadroom = Float.NaN,
+        thermalLabel = "Checking...",
+        thermalThrottled = false
+    ),
+    val logPreview: String = "",
     val conversations: List<Conversation> = emptyList(),
-    val activeConversationId: Long = -1L,
+    val activeConvId: Long = -1L,
     val messages: List<ChatMessage> = emptyList(),
     val models: List<LocalModel> = emptyList(),
     val activeLlm: LocalModel? = null,
-    val activeLlmInfo: ModelRuntimeInfo = ModelRuntimeInfo(),
-    val activeSd: LocalModel? = null,
-    val settings: InferenceSettings = InferenceSettings(),
+    val hasVision: Boolean = false,
+    val thinkingCapability: ThinkingCapability = ThinkingCapability.UNSUPPORTED,
+    val thinkingStyle: String = "NONE",
+    val lastMetrics: InferenceMetrics? = null,
+    val governorNotice: String = "",
+    val visionWarning: String = "",
+    val needsReload: Boolean = false,
+    val llmLoading: Boolean = false,
+    val generating: Boolean = false,
+    val activeGenId: Long = 0L,
+    val inputText: String = "",
     val pendingAttachments: List<ChatAttachment> = emptyList(),
-    val isLoadingModel: Boolean = false,
-    val isGenerating: Boolean = false,
-    val imageMode: Boolean = false,
-    val streamingPlainText: String = "",
-    val sdProgressLabel: String = "",
-    val statusNotice: String = "",
-    val pendingDiffusionModeModel: LocalModel? = null,
-    val lastSpeedReport: SpeedReport? = null
+    val importProgress: ImportProgressState = ImportProgressState(),
+    val benchmarkState: BenchmarkUiState = BenchmarkUiState()
 )
 
 class KhanViewModel(application: Application) : AndroidViewModel(application) {
-    private val core = AkhmCore(application)
-    private val _ui = MutableStateFlow(KhanUiState())
-    val ui: StateFlow<KhanUiState> = _ui.asStateFlow()
+    val core = AkhmCore(application.applicationContext)
 
-    private var activeJob: Job? = null
+    private val _uiState = MutableStateFlow(AppUiState())
+    val uiState: StateFlow<AppUiState> = _uiState.asStateFlow()
+
+    private val _streamingFlow = MutableStateFlow("")
+    val streamingFlow: StateFlow<String> = _streamingFlow.asStateFlow()
+
+    private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
+
+    private var saveSettingsJob: Job? = null
+    private var importJob: Job? = null
+    private var benchmarkJob: Job? = null
 
     init {
-        AkhmLogger.init(application)
-        core.onEngineNotice = { msg -> setNotice(msg) }
-        core.onEngineCrash = { msg ->
-            _ui.update {
-                it.copy(
-                    activeLlm = null,
-                    activeLlmInfo = ModelRuntimeInfo(),
-                    activeSd = null,
-                    isGenerating = false,
-                    isLoadingModel = false,
-                    streamingPlainText = "",
-                    sdProgressLabel = "",
-                    statusNotice = msg
-                )
-            }
-        }
-        bootstrap()
+        hydrateInitial()
     }
 
-    private fun bootstrap() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val settings = core.loadSettings()
-            val models = core.db.listModels()
-            var convs = core.db.listConversations()
-            if (convs.isEmpty()) {
-                core.db.createConversation("New Chat")
-                convs = core.db.listConversations()
+    private fun hydrateInitial() {
+        viewModelScope.launch {
+            val loadedSettings = withContext(Dispatchers.IO) { core.loadSettings() }
+            val crashedPath = withContext(Dispatchers.IO) { core.checkAndRecordPreviousLoadCrash() }
+            val (convs, convId, msgs, mdls, health, shouldShowWelcome) = withContext(Dispatchers.IO) {
+                var cList = core.db.listConversations()
+                val hadMessages = core.db.hasAnyMessage()
+                val hadModels = core.db.hasAnyModel()
+                val showWelcome = if (!core.isOnboardingDone()) {
+                    if (hadMessages || hadModels) {
+                        core.markOnboardingDone()
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                }
+                val cid = cList.firstOrNull()?.id ?: core.db.createConversation("New Chat").also {
+                    cList = core.db.listConversations()
+                }
+                val mList = core.db.listMessages(cid)
+                val mdlList = core.db.listModels()
+                val h = core.inspectDeviceHealth()
+                HydrationBundle(cList, cid, mList, mdlList, h, showWelcome)
             }
-            val activeId = convs.first().id
-            core.activeConversationId = activeId
-            val msgs = core.db.listMessages(activeId)
+            _uiState.update {
+                it.copy(
+                    settings = loadedSettings,
+                    settingsLoaded = true,
+                    showWelcomeDialog = shouldShowWelcome,
+                    conversations = convs,
+                    activeConvId = convId,
+                    messages = msgs,
+                    models = mdls,
+                    deviceHealth = health,
+                    logPreview = AkhmLogger.readRecentLogs()
+                )
+            }
+            if (!crashedPath.isNullOrBlank()) {
+                _snackbarEvents.tryEmit("Previous load of ${File(crashedPath).name} crashed; auto-reload skipped.")
+            }
+        }
+    }
 
-            val lastSdPath = core.getLastPickedSdPath()
-            val lastSd = models.firstOrNull { it.type == "DIFFUSION" && it.path == lastSdPath }
-                ?: models.firstOrNull { it.type == "DIFFUSION" }
+    fun dismissWelcomeDialog() {
+        core.markOnboardingDone()
+        _uiState.update { it.copy(showWelcomeDialog = false) }
+    }
 
-            _ui.update {
+    fun updateSettings(newSettings: InferenceSettings) {
+        _uiState.update {
+            it.copy(
+                settings = newSettings,
+                needsReload = core.needsReloadForSettings(newSettings)
+            )
+        }
+        saveSettingsJob?.cancel()
+        saveSettingsJob = viewModelScope.launch {
+            delay(250L)
+            withContext(Dispatchers.IO) { core.saveSettings(newSettings) }
+        }
+    }
+
+    fun updateInputText(text: String) {
+        _uiState.update { it.copy(inputText = text) }
+    }
+
+    fun removeAttachment(att: ChatAttachment) {
+        _uiState.update { it.copy(pendingAttachments = it.pendingAttachments - att) }
+    }
+
+    fun prepareAttachment(uri: Uri, kind: String) {
+        viewModelScope.launch {
+            core.prepareAttachment(uri, kind, _uiState.value.settings.visionMaxTokens)
+                .onSuccess { att ->
+                    _uiState.update { it.copy(pendingAttachments = it.pendingAttachments + att) }
+                }
+                .onFailure { err ->
+                    _snackbarEvents.tryEmit(err.message ?: "Attachment failed. Check file format and try again.")
+                }
+        }
+    }
+
+    fun importModel(uri: Uri, expectedType: String) {
+        if (_uiState.value.importProgress.active) return
+        importJob = viewModelScope.launch {
+            val displayName = withContext(Dispatchers.IO) { core.queryDisplayName(uri) }
+            _uiState.update {
+                it.copy(importProgress = ImportProgressState(active = true, fileName = displayName))
+            }
+            try {
+                val res = core.importModelAtomic(uri, expectedType) { copied, total ->
+                    _uiState.update {
+                        it.copy(
+                            importProgress = ImportProgressState(
+                                active = true,
+                                fileName = displayName,
+                                copiedBytes = copied,
+                                totalBytes = total
+                            )
+                        )
+                    }
+                }
+                res.onSuccess {
+                    refreshDb()
+                    _snackbarEvents.tryEmit("Imported ${it.name}.")
+                }.onFailure { err ->
+                    _snackbarEvents.tryEmit(err.message ?: "Model import failed.")
+                }
+            } catch (_: CancellationException) {
+                _snackbarEvents.tryEmit("Import cancelled.")
+            } finally {
+                _uiState.update { it.copy(importProgress = ImportProgressState()) }
+            }
+        }
+    }
+
+    fun cancelImport() {
+        importJob?.cancel()
+        importJob = null
+    }
+
+    fun refreshDb(targetConvId: Long = _uiState.value.activeConvId) {
+        viewModelScope.launch {
+            val (convs, cid, msgs, mdls) = withContext(Dispatchers.IO) {
+                var cList = core.db.listConversations()
+                val resolvedCid = if (cList.any { it.id == targetConvId }) {
+                    targetConvId
+                } else {
+                    cList.firstOrNull()?.id ?: core.db.createConversation("New Chat").also {
+                        cList = core.db.listConversations()
+                    }
+                }
+                val mList = core.db.listMessages(resolvedCid)
+                val mdlList = core.db.listModels()
+                DbBundle(cList, resolvedCid, mList, mdlList)
+            }
+            _uiState.update {
                 it.copy(
                     conversations = convs,
-                    activeConversationId = activeId,
+                    activeConvId = cid,
                     messages = msgs,
-                    models = models,
-                    activeSd = lastSd,
-                    settings = settings
+                    models = mdls
                 )
-            }
-
-            // Remember the model last picked by the user (only if not crash-loop guarded)
-            val lastLlmPath = core.getLastPickedLlmPath()
-            val lastLlm = models.firstOrNull { it.type == "GGUF" && it.path == lastLlmPath }
-            if (lastLlm != null && !core.engineClient.isCrashLoopBlocked(lastLlm.fingerprint)) {
-                selectLlmModel(lastLlm, userInitiated = false)
             }
         }
     }
 
-    fun setNotice(message: String) {
-        _ui.update { it.copy(statusNotice = message) }
-    }
-
-    fun clearNotice() {
-        _ui.update { it.copy(statusNotice = "") }
-    }
-
-    fun toggleImageMode() {
-        _ui.update { state ->
-            val next = !state.imageMode
-            if (next && state.models.none { it.type == "DIFFUSION" }) {
-                state.copy(
-                    imageMode = false,
-                    statusNotice = "No image model imported. Open Model in [+] to import a diffusion model."
-                )
-            } else {
-                state.copy(imageMode = next, statusNotice = "")
-            }
-        }
-    }
-
-    fun importModel(uri: Uri) {
+    fun refreshTelemetry() {
         viewModelScope.launch {
-            _ui.update { it.copy(isLoadingModel = true, statusNotice = "Inspecting and importing file…") }
-            when (val res = core.importModelFromUri(uri)) {
-                is AkhmCore.ImportOutcome.Imported -> {
-                    val models = withContext(Dispatchers.IO) { core.db.listModels() }
-                    _ui.update {
-                        it.copy(
-                            models = models,
-                            isLoadingModel = false,
-                            pendingDiffusionModeModel = if (res.needsDiffusionModeChoice) res.model else null,
-                            statusNotice = "Imported ${res.model.name}."
-                        )
-                    }
-                    if (res.model.type == "GGUF") {
-                        selectLlmModel(res.model, userInitiated = true)
-                    } else if (res.model.type == "DIFFUSION") {
-                        core.setLastPickedSdPath(res.model.path)
-                        _ui.update { it.copy(activeSd = res.model) }
-                    }
-                }
-                is AkhmCore.ImportOutcome.Error -> {
-                    _ui.update { it.copy(isLoadingModel = false, statusNotice = res.message) }
-                }
-            }
-        }
-    }
-
-    fun confirmDiffusionMode(model: LocalModel, mode: DiffusionMode) {
-        val current = model.diffusionProfile()
-        val updated = current.copy(
-            mode = mode,
-            steps = mode.defaultSteps,
-            cfgScale = mode.defaultCfg,
-            sampler = mode.defaultSampler
-        )
-        updateDiffusionProfile(model, updated)
-        _ui.update { it.copy(pendingDiffusionModeModel = null) }
-    }
-
-    fun updateDiffusionProfile(model: LocalModel, profile: DiffusionProfile) {
-        viewModelScope.launch(Dispatchers.IO) {
-            core.db.updateDiffusionProfile(model.id, profile.toJson())
-            val models = core.db.listModels()
-            val updated = models.firstOrNull { it.id == model.id }
-            _ui.update {
+            val health = withContext(Dispatchers.IO) { core.inspectDeviceHealth() }
+            _uiState.update {
                 it.copy(
-                    models = models,
-                    activeSd = if (it.activeSd?.id == model.id) updated else it.activeSd
+                    deviceHealth = health,
+                    logPreview = AkhmLogger.readRecentLogs()
                 )
             }
         }
     }
 
-    fun pairMmproj(llmModel: LocalModel, mmprojPath: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            core.db.updateModelMmproj(llmModel.id, mmprojPath)
-            val models = core.db.listModels()
-            val refreshed = models.firstOrNull { it.id == llmModel.id }
-            _ui.update { it.copy(models = models) }
-            if (refreshed != null && core.loadedLlm?.id == llmModel.id) {
-                selectLlmModel(refreshed, userInitiated = true)
-            }
-        }
+    fun clearLogs() {
+        AkhmLogger.clearLogs(getApplication())
+        _uiState.update { it.copy(logPreview = AkhmLogger.readRecentLogs()) }
     }
 
-    fun selectLlmModel(model: LocalModel, userInitiated: Boolean = true) {
+    fun createNewConversation() {
         viewModelScope.launch {
-            _ui.update { it.copy(isLoadingModel = true, imageMode = false, statusNotice = "Loading ${model.name}…") }
-            when (val res = core.loadLlmModel(model, overrideUserRetry = userInitiated)) {
-                is AkhmCore.LoadResult.Ready -> {
-                    _ui.update {
-                        it.copy(
-                            activeLlm = model,
-                            activeLlmInfo = res.info,
-                            isLoadingModel = false,
-                            statusNotice = res.notice
-                        )
-                    }
+            val newId = withContext(Dispatchers.IO) { core.db.createConversation("New Chat") }
+            refreshDb(newId)
+        }
+    }
+
+    fun deleteConversation(convId: Long) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { core.db.deleteConversation(convId) }
+            refreshDb()
+        }
+    }
+
+    fun loadLlmModel(model: LocalModel) {
+        val state = _uiState.value
+        if (state.llmLoading || state.generating) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(llmLoading = true) }
+            val resolvedMmproj = withContext(Dispatchers.IO) { core.resolveMmprojPath(model, state.models) }
+            val ok = core.loadLlm(model, state.settings, resolvedMmproj)
+            if (ok) {
+                _uiState.update {
+                    it.copy(
+                        llmLoading = false,
+                        activeLlm = model,
+                        hasVision = core.activeHasVision,
+                        thinkingCapability = core.activeThinkingCapability,
+                        thinkingStyle = core.activeThinkingStyle,
+                        lastMetrics = null,
+                        governorNotice = core.lastGovernorNotice,
+                        visionWarning = core.lastVisionWarning,
+                        needsReload = false
+                    )
                 }
-                is AkhmCore.LoadResult.Error -> {
-                    _ui.update {
-                        it.copy(
-                            isLoadingModel = false,
-                            statusNotice = res.message
-                        )
-                    }
+                if (core.lastVisionWarning.isNotBlank()) {
+                    _snackbarEvents.tryEmit(core.lastVisionWarning)
                 }
+            } else {
+                val err = core.lastNativeError().ifBlank { "Check RAM headroom or file integrity." }
+                _uiState.update {
+                    it.copy(
+                        llmLoading = false,
+                        activeLlm = null,
+                        hasVision = false,
+                        thinkingCapability = ThinkingCapability.UNSUPPORTED,
+                        thinkingStyle = "NONE",
+                        lastMetrics = null,
+                        governorNotice = "",
+                        visionWarning = "",
+                        needsReload = false
+                    )
+                }
+                _snackbarEvents.tryEmit("Failed to load ${model.name}: $err")
+            }
+            refreshTelemetry()
+        }
+    }
+
+    fun reloadActiveModel() {
+        _uiState.value.activeLlm?.let { loadLlmModel(it) }
+    }
+
+    fun pairMmproj(model: LocalModel, mmprojPath: String) {
+        viewModelScope.launch {
+            val updated = withContext(Dispatchers.IO) {
+                core.db.updateModelMmproj(model.id, mmprojPath)
+                core.db.listModels().firstOrNull { it.id == model.id }
+            }
+            refreshDb()
+            if (updated != null && _uiState.value.activeLlm?.id == model.id) {
+                loadLlmModel(updated)
             }
         }
     }
 
-    fun selectSdModel(model: LocalModel) {
-        core.setLastPickedSdPath(model.path)
-        _ui.update { it.copy(activeSd = model, imageMode = true, statusNotice = "Selected ${model.name} for image generation.") }
+    fun renameModel(model: LocalModel, newName: String) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { core.db.renameModel(model.id, newName) }
+            if (_uiState.value.activeLlm?.id == model.id) {
+                _uiState.update { it.copy(activeLlm = it.activeLlm?.copy(name = newName)) }
+            }
+            refreshDb()
+        }
     }
 
     fun deleteModel(model: LocalModel) {
-        viewModelScope.launch(Dispatchers.IO) {
-            core.onModelDeleted(model)
-            val models = core.db.listModels()
-            _ui.update { state ->
-                state.copy(
-                    models = models,
-                    activeLlm = if (state.activeLlm?.id == model.id) null else state.activeLlm,
-                    activeLlmInfo = if (state.activeLlm?.id == model.id) ModelRuntimeInfo() else state.activeLlmInfo,
-                    activeSd = if (state.activeSd?.id == model.id) null else state.activeSd
-                )
-            }
-        }
-    }
-
-    fun saveSettings(newSettings: InferenceSettings) {
-        viewModelScope.launch(Dispatchers.IO) {
-            core.saveSettings(newSettings)
-            _ui.update { it.copy(settings = newSettings) }
-            if (newSettings.systemPrompt.isNotBlank() && core.loadedLlm != null) {
-                core.predecodeSystemPrompt(
-                    newSettings.systemPrompt,
-                    newSettings.enableThinking && core.loadedLlmInfo.supportsThinking
-                )
-            }
-        }
-    }
-
-    // ---- Conversations ----
-
-    fun startNewChat() {
-        viewModelScope.launch(Dispatchers.IO) {
-            core.saveActiveChatKvState()
-            val newId = core.db.createConversation("New Chat")
-            core.activeConversationId = newId
-            val convs = core.db.listConversations()
-            core.engineClient.withService { it.llmTrimCache() }
-            val settings = _ui.value.settings
-            if (settings.systemPrompt.isNotBlank() && core.loadedLlm != null) {
-                core.predecodeSystemPrompt(
-                    settings.systemPrompt,
-                    settings.enableThinking && core.loadedLlmInfo.supportsThinking
-                )
-            }
-            _ui.update {
-                it.copy(
-                    conversations = convs,
-                    activeConversationId = newId,
-                    messages = emptyList(),
-                    pendingAttachments = emptyList(),
-                    streamingPlainText = "",
-                    statusNotice = ""
-                )
-            }
-        }
-    }
-
-    fun switchConversation(conversationId: Long) {
-        if (conversationId == _ui.value.activeConversationId) return
-        viewModelScope.launch(Dispatchers.IO) {
-            core.saveActiveChatKvState()
-            core.activeConversationId = conversationId
-            val msgs = core.db.listMessages(conversationId)
-            val restored = core.restoreChatKvState(conversationId)
-            if (!restored) {
-                core.engineClient.withService { it.llmTrimCache() }
-            }
-            _ui.update {
-                it.copy(
-                    activeConversationId = conversationId,
-                    messages = msgs,
-                    pendingAttachments = emptyList(),
-                    streamingPlainText = ""
-                )
-            }
-        }
-    }
-
-    fun deleteConversation(conversationId: Long) {
-        viewModelScope.launch(Dispatchers.IO) {
-            core.onConversationDeleted(conversationId)
-            var convs = core.db.listConversations()
-            if (convs.isEmpty()) {
-                core.db.createConversation("New Chat")
-                convs = core.db.listConversations()
-            }
-            val nextId = if (_ui.value.activeConversationId == conversationId) {
-                convs.first().id
-            } else {
-                _ui.value.activeConversationId
-            }
-            core.activeConversationId = nextId
-            val msgs = core.db.listMessages(nextId)
-            _ui.update {
-                it.copy(
-                    conversations = convs,
-                    activeConversationId = nextId,
-                    messages = msgs
-                )
-            }
-        }
-    }
-
-    // ---- Attachments ----
-
-    fun attachPhoto(uri: Uri) {
         viewModelScope.launch {
-            val att = core.importPhotoAttachment(uri)
-            if (att != null) {
-                _ui.update { it.copy(pendingAttachments = it.pendingAttachments + att, imageMode = false) }
-            } else {
-                setNotice("Could not read selected photo.")
-            }
-        }
-    }
-
-    fun attachFile(uri: Uri) {
-        viewModelScope.launch {
-            val (list, note) = core.importFileAttachment(uri)
-            _ui.update {
-                it.copy(
-                    pendingAttachments = it.pendingAttachments + list,
-                    imageMode = false,
-                    statusNotice = note
-                )
-            }
-        }
-    }
-
-    fun removePendingAttachment(index: Int) {
-        _ui.update { state ->
-            state.copy(pendingAttachments = state.pendingAttachments.filterIndexed { i, _ -> i != index })
-        }
-    }
-
-    // ---- Send / Stop ----
-
-    fun send(inputText: String) {
-        val text = inputText.trim()
-        val state = _ui.value
-        if (state.isGenerating || state.isLoadingModel) return
-        if (text.isEmpty() && state.pendingAttachments.isEmpty()) return
-
-        if (state.imageMode) {
-            sendImagePrompt(text)
-        } else {
-            sendChatMessage(text, state.pendingAttachments)
-        }
-    }
-
-    private fun sendChatMessage(text: String, attachments: List<ChatAttachment>) {
-        val convId = _ui.value.activeConversationId
-        if (convId <= 0L) return
-
-        val llmPrompt = buildString {
-            val imgCount = attachments.count { it.kind == "IMAGE" }
-            repeat(imgCount) { append(AkhmValidators.MEDIA_MARKER).append('\n') }
-            for (att in attachments) {
-                if (att.extractedText.isNotBlank()) {
-                    append("[File: ${att.name}]\n${att.extractedText}\n\n")
+            val active = _uiState.value.activeLlm
+            if (active?.id == model.id || (model.type == "MMPROJ" && core.loadedConfig?.mmprojPath == model.path)) {
+                core.unloadLlmSync()
+                _uiState.update {
+                    it.copy(
+                        activeLlm = null,
+                        hasVision = false,
+                        thinkingCapability = ThinkingCapability.UNSUPPORTED,
+                        thinkingStyle = "NONE",
+                        lastMetrics = null,
+                        needsReload = false
+                    )
                 }
             }
-            append(text)
-        }.trim()
+            withContext(Dispatchers.IO) { core.db.deleteModel(model) }
+            refreshDb()
+        }
+    }
 
-        val summary = attachments.joinToString(", ") { it.name }
-        val imgPaths = attachments.filter { it.kind == "IMAGE" && it.localPath.isNotBlank() }.map { it.localPath }
+    fun stopGeneration() {
+        core.stopLlm(_uiState.value.activeGenId)
+    }
 
-        val userMsg = ChatMessage(
-            conversationId = convId,
-            role = "user",
-            content = text.ifBlank { summary },
-            attachmentsSummary = summary,
-            llmPrompt = llmPrompt,
-            imagePaths = imgPaths
-        )
+    fun sendUserMessage() {
+        val state = _uiState.value
+        val rawText = state.inputText.trim()
+        if (rawText.isEmpty() && state.pendingAttachments.isEmpty()) return
+        if (state.generating || state.activeConvId < 0L) return
 
-        activeJob = viewModelScope.launch {
-            val historyAfterInsert = withContext(Dispatchers.IO) {
-                core.db.insertMessage(userMsg)
-                if (_ui.value.messages.isEmpty()) {
-                    core.db.updateConversationTitle(convId, text.ifBlank { summary }.take(48))
+        val atts = state.pendingAttachments
+        val images = atts.filter { it.kind == "IMAGE" && it.localPath.isNotBlank() }.map { it.localPath }
+        val docContext = atts.filter { it.extractedText.isNotBlank() }
+            .joinToString("\n\n") { "[Attached ${it.kind}: ${it.name}]\n${it.extractedText}" }
+        val summary = atts.joinToString(" • ") { "[${it.kind}] ${it.name}" }
+
+        val displayPrompt = rawText.ifBlank {
+            if (images.isNotEmpty()) "Describe this image." else "Summarize the attached file(s)."
+        }
+        val fullLlmPrompt = buildString {
+            if (docContext.isNotBlank()) append(docContext).append("\n\n")
+            append(displayPrompt)
+        }
+
+        val convId = state.activeConvId
+        val wasEmpty = state.messages.isEmpty()
+        _uiState.update { it.copy(inputText = "", pendingAttachments = emptyList()) }
+
+        viewModelScope.launch {
+            val (updatedMsgs, updatedConvs) = withContext(Dispatchers.IO) {
+                if (wasEmpty) {
+                    core.db.updateConversationTitle(convId, displayPrompt.take(40))
                 }
+                core.db.insertMessage(
+                    ChatMessage(
+                        conversationId = convId,
+                        role = "user",
+                        content = displayPrompt,
+                        attachmentsSummary = summary,
+                        llmPrompt = fullLlmPrompt,
+                        imagePaths = images
+                    )
+                )
+                core.db.listMessages(convId) to core.db.listConversations()
+            }
+            _uiState.update { it.copy(messages = updatedMsgs, conversations = updatedConvs) }
+            launchGeneration(updatedMsgs, convId)
+        }
+    }
+
+    fun editMessage(msg: ChatMessage) {
+        val state = _uiState.value
+        val keepPaths = msg.imagePaths.toSet()
+        val restoredAtts = msg.imagePaths.map { p ->
+            ChatAttachment(name = File(p).name, kind = "IMAGE", localPath = p)
+        }
+        _uiState.update {
+            it.copy(
+                inputText = msg.content,
+                pendingAttachments = if (restoredAtts.isNotEmpty()) restoredAtts else it.pendingAttachments
+            )
+        }
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                core.db.deleteMessagesFrom(state.activeConvId, msg.id, keepPaths = keepPaths)
+            }
+            refreshDb()
+        }
+    }
+
+    fun regenerateMessage(msg: ChatMessage) {
+        val state = _uiState.value
+        if (state.generating) return
+        val convId = state.activeConvId
+        viewModelScope.launch {
+            val updatedHistory = withContext(Dispatchers.IO) {
+                core.db.deleteMessagesFrom(convId, msg.id)
                 core.db.listMessages(convId)
             }
-            val convs = withContext(Dispatchers.IO) { core.db.listConversations() }
-            _ui.update {
-                it.copy(
-                    conversations = convs,
-                    messages = historyAfterInsert,
-                    pendingAttachments = emptyList(),
-                    isGenerating = true,
-                    streamingPlainText = "",
-                    statusNotice = ""
-                )
-            }
+            _uiState.update { it.copy(messages = updatedHistory) }
+            launchGeneration(updatedHistory, convId)
+        }
+    }
 
-            // Stream plain text with 75 ms UI throttle (within 50-100 ms spec)
-            val streamBuf = StringBuilder()
-            val flushJob = launch {
-                while (true) {
-                    delay(75L)
-                    val snap = synchronized(streamBuf) { streamBuf.toString() }
-                    if (snap != _ui.value.streamingPlainText) {
-                        _ui.update { it.copy(streamingPlainText = snap) }
+    private fun launchGeneration(historyForGen: List<ChatMessage>, convId: Long) {
+        val state = _uiState.value
+        if (state.activeLlm == null) {
+            _snackbarEvents.tryEmit("Load an Active Model first in the Models tab or top bar.")
+            return
+        }
+        val genId = core.nextGenId()
+        _uiState.update { it.copy(activeGenId = genId, generating = true) }
+        _streamingFlow.value = ""
+
+        viewModelScope.launch {
+            val utf8Accum = ByteArrayOutputStream(1024)
+            var lastUiMs = 0L
+            val tps = core.generateLlm(
+                genId = genId,
+                history = historyForGen,
+                settings = _uiState.value.settings
+            ) { chunk ->
+                utf8Accum.write(chunk)
+                val now = System.currentTimeMillis()
+                if (now - lastUiMs >= 50L) {
+                    lastUiMs = now
+                    if (_uiState.value.activeGenId == genId) {
+                        _streamingFlow.value = utf8Accum.toString("UTF-8")
                     }
                 }
             }
 
-            val res = core.generateChatReply(
-                history = historyAfterInsert,
-                settings = _ui.value.settings,
-                attachments = attachments,
-                onTokenChunk = { piece ->
-                    synchronized(streamBuf) { streamBuf.append(piece) }
-                }
-            )
-            flushJob.cancel()
-
-            if (res.error.isNotBlank() && res.fullRawText.isBlank()) {
-                _ui.update {
-                    it.copy(
-                        isGenerating = false,
-                        streamingPlainText = "",
-                        statusNotice = res.error
+            val finalRaw = utf8Accum.toString("UTF-8")
+            val cur = _uiState.value
+            val expectOpen = (cur.thinkingCapability == ThinkingCapability.ALWAYS_ON ||
+                (cur.thinkingCapability == ThinkingCapability.TOGGLEABLE && cur.settings.enableThinking)) &&
+                core.lastTemplateOpenedThink
+            val updatedMsgs = if (tps >= 0f && finalRaw.isNotBlank()) {
+                val split = AkhmValidators.splitThinkingBlocks(finalRaw, expectOpen)
+                // A5: Keep unclosed reasoning in Thinking panel even when max_tokens hit before closing tag
+                withContext(Dispatchers.IO) {
+                    core.db.insertMessage(
+                        ChatMessage(
+                            conversationId = convId,
+                            role = "assistant",
+                            content = split.answer,
+                            thinking = split.thinking,
+                            tps = tps
+                        )
                     )
+                    core.db.listMessages(convId)
                 }
-                return@launch
+            } else {
+                null
             }
 
-            val split = AkhmValidators.splitThinkingBlocks(res.fullRawText, expectOpenThink = res.openedThinkInPrompt)
-            val activeModelName = core.loadedLlm?.name ?: _ui.value.activeLlm?.name ?: ""
-            val assistantMsg = ChatMessage(
-                conversationId = convId,
-                role = "assistant",
-                content = split.answer.ifBlank { res.fullRawText },
-                thinking = split.thinking,
-                tps = res.metrics.decodeTps,
-                modelLabel = activeModelName
-            )
-
-            val updatedMsgs = withContext(Dispatchers.IO) {
-                core.db.insertMessage(assistantMsg)
-                core.db.listMessages(convId)
-            }
-            _ui.update {
+            _uiState.update {
                 it.copy(
-                    messages = updatedMsgs,
-                    activeLlm = core.loadedLlm ?: it.activeLlm,
-                    activeLlmInfo = core.loadedLlmInfo,
-                    isGenerating = false,
-                    streamingPlainText = "",
-                    lastSpeedReport = res.speedReport ?: it.lastSpeedReport
+                    generating = false,
+                    lastMetrics = core.lastMetrics,
+                    governorNotice = core.lastGovernorNotice,
+                    messages = updatedMsgs ?: it.messages
                 )
             }
+            _streamingFlow.value = ""
+            if (tps < 0f) {
+                val detail = core.lastNativeError().ifBlank { "Ensure a GGUF model is loaded." }
+                _snackbarEvents.tryEmit("Generation error: $detail")
+            } else if (finalRaw.isBlank()) {
+                _snackbarEvents.tryEmit("Model returned empty output. Try toggling Thinking Off or reloading.")
+            }
         }
     }
 
-    private fun sendImagePrompt(prompt: String) {
-        val convId = _ui.value.activeConversationId
-        if (convId <= 0L || prompt.isBlank()) return
+    fun runInAppBenchmark(appVersion: String, llamaCommit: String) {
+        val state = _uiState.value
+        val active = state.activeLlm ?: return
+        if (state.benchmarkState.running || state.generating || state.llmLoading) return
 
-        val userMsg = ChatMessage(
-            conversationId = convId,
-            role = "user",
-            content = prompt
-        )
-
-        activeJob = viewModelScope.launch {
-            val historyAfterInsert = withContext(Dispatchers.IO) {
-                core.db.insertMessage(userMsg)
-                if (_ui.value.messages.isEmpty()) {
-                    core.db.updateConversationTitle(convId, prompt.take(48))
+        benchmarkJob = viewModelScope.launch {
+            _uiState.update { it.copy(benchmarkState = BenchmarkUiState(running = true, statusText = "Computing model SHA-256...")) }
+            try {
+                val sha256 = withContext(Dispatchers.IO) {
+                    active.sha256.ifBlank { computeFileSha256(File(active.path)) }
                 }
-                core.db.listMessages(convId)
-            }
-            val convs = withContext(Dispatchers.IO) { core.db.listConversations() }
-            _ui.update {
-                it.copy(
-                    conversations = convs,
-                    messages = historyAfterInsert,
-                    isGenerating = true,
-                    sdProgressLabel = "Preparing image model…",
-                    statusNotice = ""
-                )
-            }
+                val benchSettings = state.settings.copy(temp = 0.0f, maxTokens = 128, enableThinking = false)
+                val fixedPrompt = "Explain in three clear sentences how local on-device AI inference protects user privacy."
+                val followUpPrompt = "Now summarize that in one bullet point."
 
-            val res = core.generateImage(prompt) { step, total, sec ->
-                val label = if (total > 0) {
-                    "Step $step / $total (${"%.1f".format(sec)}s/step)"
-                } else {
-                    "Generating image…"
-                }
-                _ui.update { it.copy(sdProgressLabel = label) }
-            }
+                val runsArray = JSONArray()
+                var peakPssKb = 0
 
-            if (res.error.isNotBlank() || res.imagePath.isBlank()) {
-                _ui.update {
-                    it.copy(
-                        isGenerating = false,
-                        sdProgressLabel = "",
-                        statusNotice = res.error.ifBlank { "Image generation failed." }
-                    )
-                }
-                return@launch
-            }
+                // 1 warm-up + 3 measured runs
+                for (runIdx in 0..3) {
+                    val label = if (runIdx == 0) "Warm-up" else "Measured run $runIdx/3"
+                    _uiState.update { it.copy(benchmarkState = it.benchmarkState.copy(statusText = "$label (cold prompt)...")) }
+                    val genId1 = core.nextGenId()
+                    val msg1 = listOf(ChatMessage(conversationId = -1L, role = "user", content = fixedPrompt))
+                    core.generateLlm(genId1, msg1, benchSettings) { }
+                    val m1 = core.lastMetrics
 
-            val sdName = core.loadedSd?.name ?: _ui.value.activeSd?.name ?: "Image"
-            val assistantMsg = ChatMessage(
-                conversationId = convId,
-                role = "assistant",
-                content = "",
-                tps = res.secPerStep.toFloat(),
-                modelLabel = "$sdName · ${"%.2f".format(res.secPerStep)} s/step",
-                imagePaths = listOf(res.imagePath)
-            )
-            val updatedMsgs = withContext(Dispatchers.IO) {
-                core.db.insertMessage(assistantMsg)
-                core.db.listMessages(convId)
-            }
-            _ui.update {
-                it.copy(
-                    messages = updatedMsgs,
-                    activeSd = core.loadedSd ?: it.activeSd,
-                    activeLlm = core.loadedLlm,
-                    isGenerating = false,
-                    sdProgressLabel = "",
-                    lastSpeedReport = res.speedReport ?: it.lastSpeedReport
-                )
-            }
-        }
-    }
+                    val mi = Debug.MemoryInfo()
+                    Debug.getMemoryInfo(mi)
+                    peakPssKb = maxOf(peakPssKb, mi.totalPss)
 
-    fun stop() {
-        core.stopActiveOperation()
-        _ui.update { it.copy(isGenerating = false, isLoadingModel = false, sdProgressLabel = "") }
-    }
+                    if (runIdx > 0 && m1 != null) {
+                        _uiState.update { it.copy(benchmarkState = it.benchmarkState.copy(statusText = "$label (follow-up)...")) }
+                        val genId2 = core.nextGenId()
+                        val msg2 = msg1 + listOf(
+                            ChatMessage(conversationId = -1L, role = "assistant", content = "Local inference keeps data on your device."),
+                            ChatMessage(conversationId = -1L, role = "user", content = followUpPrompt)
+                        )
+                        core.generateLlm(genId2, msg2, benchSettings) { }
+                        val m2 = core.lastMetrics
 
-    fun onAppBackground() {
-        viewModelScope.launch(Dispatchers.IO) {
-            core.saveActiveChatKvState()
-        }
-    }
+                        Debug.getMemoryInfo(mi)
+                        peakPssKb = maxOf(peakPssKb, mi.totalPss)
 
-    // ---- Speed report copy & inline image Save / Share ----
-
-    fun copySpeedReport(context: Context) {
-        val report = _ui.value.lastSpeedReport ?: core.lastSpeedReport
-        if (report == null) {
-            setNotice("No speed report available yet.")
-            return
-        }
-        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-        cm.setPrimaryClip(ClipData.newPlainText("KHAN-AI Speed Report", report.formatLocalReport()))
-        setNotice("Speed report copied.")
-    }
-
-    fun saveImageToGallery(context: Context, imagePath: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val file = File(imagePath)
-            if (!file.exists()) {
-                setNotice("Image file not found.")
-                return@launch
-            }
-            val ok = runCatching {
-                val cv = ContentValues().apply {
-                    put(MediaStore.Images.Media.DISPLAY_NAME, "KHAN_${System.currentTimeMillis()}.png")
-                    put(MediaStore.Images.Media.MIME_TYPE, "image/png")
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/KHAN-AI")
+                        runsArray.put(JSONObject().apply {
+                            put("run", runIdx)
+                            put("cold_ttft_ms", m1.ttftMs)
+                            put("cold_prefill_tps", m1.prefillTps)
+                            put("cold_decode_tps", m1.decodeTps)
+                            put("followup_ttft_ms", m2?.ttftMs ?: -1f)
+                            put("followup_reused_tokens", m2?.reusedTokens ?: 0)
+                            put("peak_pss_mb", peakPssKb / 1024.0)
+                        })
                     }
                 }
-                val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv)
-                    ?: return@runCatching false
-                context.contentResolver.openOutputStream(uri)?.use { out ->
-                    file.inputStream().use { inp -> inp.copyTo(out) }
-                } != null
-            }.getOrDefault(false)
-            setNotice(if (ok) "Image saved to gallery." else "Could not save image.")
+
+                val health = withContext(Dispatchers.IO) { core.inspectDeviceHealth() }
+                val report = JSONObject().apply {
+                    put("app", "KHAN-AI")
+                    put("app_version", appVersion)
+                    put("llama_cpp_commit", llamaCommit)
+                    put("device_model", Build.MODEL)
+                    put("soc", health.socLabel)
+                    put("android_sdk", Build.VERSION.SDK_INT)
+                    put("model_name", active.name)
+                    put("model_sha256", sha256)
+                    put("n_ctx", state.settings.nCtx)
+                    put("kv_q8", state.settings.kvQ8)
+                    put("use_mmap", state.settings.useMmap)
+                    put("peak_pss_mb", peakPssKb / 1024.0)
+                    put("thermal_label", health.thermalLabel)
+                    put("thermal_headroom", if (health.thermalHeadroom.isNaN()) JSONObject.NULL else health.thermalHeadroom)
+                    put("runs", runsArray)
+                }.toString(2)
+
+                _uiState.update {
+                    it.copy(
+                        benchmarkState = BenchmarkUiState(
+                            running = false,
+                            statusText = "Benchmark complete (3 measured runs, peak PSS ${peakPssKb / 1024} MB). Tap Copy JSON to export.",
+                            lastJsonReport = report
+                        )
+                    )
+                }
+            } catch (_: CancellationException) {
+                _uiState.update { it.copy(benchmarkState = it.benchmarkState.copy(running = false, statusText = "Benchmark stopped.")) }
+            } catch (t: Throwable) {
+                _uiState.update { it.copy(benchmarkState = it.benchmarkState.copy(running = false, statusText = "Benchmark failed: ${t.message}")) }
+            }
         }
     }
 
-    fun shareImage(context: Context, imagePath: String) {
-        val file = File(imagePath)
-        if (!file.exists()) {
-            setNotice("Image file not found.")
-            return
-        }
-        runCatching {
-            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-            val intent = Intent(Intent.ACTION_SEND).apply {
-                type = "image/png"
-                putExtra(Intent.EXTRA_STREAM, uri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    fun stopBenchmark() {
+        benchmarkJob?.cancel()
+        core.stopLlm(Long.MAX_VALUE)
+        _uiState.update { it.copy(benchmarkState = it.benchmarkState.copy(running = false, statusText = "Benchmark stopped.")) }
+    }
+
+    private fun computeFileSha256(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { inp ->
+            val buf = ByteArray(1024 * 1024)
+            var n: Int
+            while (inp.read(buf).also { n = it } != -1) {
+                md.update(buf, 0, n)
             }
-            context.startActivity(Intent.createChooser(intent, "Share image"))
-        }.onFailure {
-            setNotice("Could not share image.")
         }
+        return md.digest().joinToString("") { "%02x".format(it) }
     }
 
     override fun onCleared() {
-        core.shutdown()
         super.onCleared()
+        core.shutdownAsync()
     }
 }
+
+private data class HydrationBundle(
+    val conversations: List<Conversation>,
+    val activeConvId: Long,
+    val messages: List<ChatMessage>,
+    val models: List<LocalModel>,
+    val health: DeviceHealth,
+    val showWelcome: Boolean
+)
+
+private data class DbBundle(
+    val conversations: List<Conversation>,
+    val activeConvId: Long,
+    val messages: List<ChatMessage>,
+    val models: List<LocalModel>
+)

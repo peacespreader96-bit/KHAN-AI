@@ -6,8 +6,6 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-val kleidiAiEnabled = (project.findProperty("KLEIDIAI")?.toString() ?: "ON")
-
 android {
     namespace = "com.akhm.app"
     compileSdk = 36
@@ -17,8 +15,8 @@ android {
         applicationId = "com.akhm.app"
         minSdk = 28
         targetSdk = 36
-        versionCode = 8
-        versionName = "4.0.0"
+        versionCode = 7
+        versionName = "3.4.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -26,12 +24,12 @@ android {
 
         externalNativeBuild {
             cmake {
+                // GGML/LLAMA/MTMD flags are centrally managed in app/src/main/cpp/CMakeLists.txt
                 arguments += listOf(
                     "-DANDROID_ABI=arm64-v8a",
                     "-DANDROID_PLATFORM=android-28",
                     "-DANDROID_STL=c++_shared",
-                    "-DCMAKE_BUILD_TYPE=Release",
-                    "-DAKHM_KLEIDIAI=$kleidiAiEnabled"
+                    "-DCMAKE_BUILD_TYPE=Release"
                 )
                 cFlags += listOf(
                     "-O3",
@@ -88,7 +86,6 @@ android {
 
     buildFeatures {
         compose = true
-        aidl = true
     }
 
     externalNativeBuild {
@@ -125,7 +122,6 @@ kotlin {
 }
 
 dependencies {
-    implementation(project(":sd_engine"))
     implementation(platform("androidx.compose:compose-bom:2026.02.00"))
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.activity:activity-compose:1.12.4")
@@ -135,6 +131,7 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended:1.7.8")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    implementation("com.tom-roush:pdfbox-android:2.0.27.0")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
