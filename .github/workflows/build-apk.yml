@@ -26,6 +26,11 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Set up Gradle 8.14.3
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14.3'
+
       - name: Install Android SDK, NDK and CMake
         run: |
           SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
@@ -44,12 +49,10 @@ jobs:
           git -C sd_engine/src/main/cpp/stable-diffusion.cpp submodule update --init --recursive --depth 1
 
       - name: Run JVM Unit Tests
-        run: |
-          chmod +x gradlew
-          ./gradlew :app:testDebugUnitTest --no-daemon
+        run: gradle :app:testDebugUnitTest --no-daemon
 
       - name: Build Debug APK (Release native libs)
-        run: ./gradlew :app:assembleDebug --no-daemon
+        run: gradle :app:assembleDebug --no-daemon
 
       - name: Build Signed Release APK (when keystore secrets are configured)
         env:
@@ -60,7 +63,7 @@ jobs:
         run: |
           if [ -n "$KEYSTORE_BASE64" ]; then
             echo "$KEYSTORE_BASE64" | base64 -d > "${RUNNER_TEMP}/khan-release.jks"
-            ./gradlew :app:assembleRelease --no-daemon \
+            gradle :app:assembleRelease --no-daemon \
               -PKEYSTORE_FILE="${RUNNER_TEMP}/khan-release.jks" \
               -PKEYSTORE_PASSWORD="${KEYSTORE_PASSWORD}" \
               -PKEY_ALIAS="${KEY_ALIAS}" \
