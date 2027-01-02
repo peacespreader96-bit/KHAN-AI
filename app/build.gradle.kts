@@ -6,6 +6,8 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val kleidiAiEnabled = (project.findProperty("KLEIDIAI")?.toString() ?: "ON")
+
 android {
     namespace = "com.akhm.app"
     compileSdk = 36
@@ -15,8 +17,8 @@ android {
         applicationId = "com.akhm.app"
         minSdk = 28
         targetSdk = 36
-        versionCode = 7
-        versionName = "3.4.0"
+        versionCode = 8
+        versionName = "4.0.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -24,19 +26,31 @@ android {
 
         externalNativeBuild {
             cmake {
-                // Optimization, hardening, and GGML/LLAMA/MTMD flags are managed in app/src/main/cpp/CMakeLists.txt
                 arguments += listOf(
                     "-DANDROID_ABI=arm64-v8a",
                     "-DANDROID_PLATFORM=android-28",
-                    "-DANDROID_STL=c++_static",
-                    "-DCMAKE_BUILD_TYPE=Release"
+                    "-DANDROID_STL=c++_shared",
+                    "-DCMAKE_BUILD_TYPE=Release",
+                    "-DAKHM_KLEIDIAI=$kleidiAiEnabled"
+                )
+                cFlags += listOf(
+                    "-O3",
+                    "-ffunction-sections",
+                    "-fdata-sections",
+                    "-fvisibility=hidden",
+                    "-DNDEBUG"
+                )
+                cppFlags += listOf(
+                    "-std=c++20",
+                    "-O3",
+                    "-ffunction-sections",
+                    "-fdata-sections",
+                    "-fvisibility=hidden",
+                    "-fvisibility-inlines-hidden",
+                    "-DNDEBUG"
                 )
             }
         }
-    }
-
-    androidResources {
-        localeFilters += listOf("en")
     }
 
     signingConfigs {
@@ -74,6 +88,7 @@ android {
 
     buildFeatures {
         compose = true
+        aidl = true
     }
 
     externalNativeBuild {
@@ -88,11 +103,6 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    lint {
-        abortOnError = true
-        checkReleaseBuilds = false
-    }
-
     packaging {
         jniLibs {
             useLegacyPackaging = false
@@ -102,12 +112,7 @@ android {
                 "META-INF/DEPENDENCIES",
                 "META-INF/LICENSE*",
                 "META-INF/NOTICE*",
-                "META-INF/*.kotlin_module",
-                "META-INF/INDEX.LIST",
-                "DebugProbesKt.bin",
-                "kotlin-tooling-metadata.json",
-                "org/bouncycastle/pqc/**",
-                "org/bouncycastle/x509/**"
+                "META-INF/*.kotlin_module"
             )
         }
     }
@@ -120,6 +125,7 @@ kotlin {
 }
 
 dependencies {
+    implementation(project(":sd_engine"))
     implementation(platform("androidx.compose:compose-bom:2026.02.00"))
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.activity:activity-compose:1.12.4")
@@ -127,9 +133,8 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.material3:material3")
-    implementation("androidx.compose.material:material-icons-core")
+    implementation("androidx.compose.material:material-icons-extended:1.7.8")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
-    implementation("com.tom-roush:pdfbox-android:2.0.27.0")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")

@@ -1,0 +1,6 @@
+{
+  global:
+    Java_com_akhm_sd_SdNative_*;
+  local:
+    *;
+};

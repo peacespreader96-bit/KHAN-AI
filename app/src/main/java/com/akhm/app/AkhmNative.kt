@@ -7,40 +7,11 @@ fun interface TokenCallback {
 }
 
 object AkhmNative {
-    const val KV_F16 = 0
-    const val KV_Q8_0 = 1
-    const val KV_Q4_0 = 2
-
-    @Volatile
-    private var loadState: Int = 0 // 0 = unloaded, 1 = loaded, -1 = failed
-
-    val isLoaded: Boolean
-        get() = loadState == 1
-
-    /** Non-blocking status check safe to read from the UI thread (never triggers System.loadLibrary). */
-    val llmAvailable: Boolean
-        get() = loadState == 1
-
-    /**
-     * Loads libakhm_llm.so lazily on first inference call (expected to run on a background thread).
-     */
-    fun ensureLoaded(): Boolean {
-        val state = loadState
-        if (state != 0) return state == 1
-        return synchronized(this) {
-            if (loadState != 0) {
-                loadState == 1
-            } else {
-                try {
-                    System.loadLibrary("akhm_llm")
-                    loadState = 1
-                    true
-                } catch (_: UnsatisfiedLinkError) {
-                    loadState = -1
-                    false
-                }
-            }
-        }
+    val llmAvailable: Boolean = try {
+        System.loadLibrary("akhm_llm")
+        true
+    } catch (_: UnsatisfiedLinkError) {
+        false
     }
 
     external fun nativeLlmLoad(
@@ -50,21 +21,33 @@ object AkhmNative {
         nThreads: Int,
         nThreadsBatch: Int,
         useMmap: Boolean,
-        kvMode: Int,
-        flashAttn: Boolean,
-        pinBigCores: Boolean,
-        visionMaxTokens: Int,
-        expPoll: Int,
-        expUbatch: Int
+        nBatch: Int,
+        nUbatch: Int,
+        pollLevel: Int,
+        pinGenCluster: Boolean,
+        pinBatchCluster: Boolean,
+        batchAllowLittle: Boolean,
+        visionMaxTokens: Int
     ): Boolean
 
-    external fun nativeLlmCpuTopology(): IntArray
     external fun nativeLlmUnload()
     external fun nativeLlmTrimCache()
     external fun nativeLlmStop(genId: Long)
-    external fun nativeLlmHasVision(): Boolean
-    external fun nativeLlmSupportsThinking(): Boolean
-    external fun nativeLlmThinkingStyleUtf8(): ByteArray
+    external fun nativeLlmCancelLoad()
+
+    external fun nativeLlmUpdateTuning(
+        nThreads: Int,
+        nThreadsBatch: Int,
+        pollLevel: Int,
+        pinGenCluster: Boolean,
+        pinBatchCluster: Boolean,
+        batchAllowLittle: Boolean
+    ): Boolean
+
+    external fun nativeLlmPredecodeSystemUtf8(promptUtf8: ByteArray): Boolean
+    external fun nativeLlmSaveChatState(filePath: String, modelFingerprint: String): Boolean
+    external fun nativeLlmLoadChatState(filePath: String, modelFingerprint: String): Boolean
+    external fun nativeLlmModelInfoJsonUtf8(): ByteArray
     external fun nativeLlmLastPromptOpenedThink(): Boolean
     external fun nativeLlmLastMetrics(): FloatArray
     external fun nativeLlmLastErrorUtf8(): ByteArray
@@ -91,6 +74,8 @@ object AkhmNative {
         topP: Float,
         topK: Int,
         repeatPenalty: Float,
+        enableSpecNgram: Boolean,
+        systemKeepTokens: Int,
         callback: TokenCallback
     ): Float
 }

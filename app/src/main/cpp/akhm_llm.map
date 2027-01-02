@@ -1,0 +1,6 @@
+{
+  global:
+    Java_com_akhm_app_AkhmNative_*;
+  local:
+    *;
+};

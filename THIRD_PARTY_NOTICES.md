@@ -1,35 +1,16 @@
 # Third-Party Notices
 
-KHAN-AI incorporates the following open-source software components:
+KHAN-AI links the following open-source native libraries (statically linked, pinned by commit):
 
-## 1. llama.cpp & ggml
-- **Project**: https://github.com/ggml-org/llama.cpp
-- **Pinned Commit**: `cc69a1f76b9990880a6cd7e06e0390260d1f74ab`
-- **License**: MIT License
-- **Usage**: Native GGUF language and multimodal (`mtmd`) inference engine compiled into `libakhm_llm.so`.
+1. **llama.cpp** (including `ggml` and `libmtmd`)
+   - Repository: https://github.com/ggml-org/llama.cpp
+   - Pinned commit: `e805ea6e42950253a1e01e3eb66f7fb147d5648b` (v1.3.0)
+   - License: MIT License
 
-## 2. Arm KleidiAI
-- **Project**: https://gitlab.arm.com/kleidi/kleidiai
-- **License**: Apache License 2.0
-- **Usage**: ARM NEON dot-product micro-kernels fetched and linked by `llama.cpp` during native CMake build.
+2. **stable-diffusion.cpp** (including its `ggml` submodule)
+   - Repository: https://github.com/leejet/stable-diffusion.cpp
+   - Pinned commit: `400a53052b71177602590abfb33f8a39829d7d0a` (master-1352-400a530)
+   - License: MIT License
 
-## 3. PdfBox-Android
-- **Artifact**: `com.tom-roush:pdfbox-android:2.0.27.0`
-- **License**: Apache License 2.0
-- **Usage**: Offline text extraction for attached PDF documents.
-
-## 4. AndroidX, Jetpack Compose & Material 3
-- **Artifacts**: `androidx.compose:compose-bom:2026.02.00`, `androidx.core:core-ktx:1.15.0`, `androidx.activity:activity-compose:1.12.4`, `androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.7`, `androidx.compose.material:material-icons-core`
-- **License**: Apache License 2.0
-- **Usage**: UI framework, lifecycle/ViewModel state management, and Material 3 components.
-
-## 5. Kotlin Standard Library & Coroutines
-- **Artifacts**: Kotlin 2.3.21, `org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0`
-- **License**: Apache License 2.0
-
-## 6. Test Dependencies (Not Shipped in Release APK)
-- **JUnit 4** (`junit:junit:4.13.2`) — Eclipse Public License 1.0
-- **JSON-java** (`org.json:json:20240303`) — Public Domain / JSON License (unit test runtime only)
-
-## Note on Project License
-A root `LICENSE` file for KHAN-AI itself is pending the repository owner's license choice (e.g., MIT or Apache-2.0).
+3. **AndroidX & Jetpack Compose**
+   - License: Apache License 2.0
